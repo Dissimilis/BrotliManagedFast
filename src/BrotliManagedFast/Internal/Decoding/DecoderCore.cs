@@ -131,6 +131,10 @@ internal sealed class DecoderCore
     /// unchecked in the fast loop.
     /// </summary>
     private readonly int[] _literalCtxTree = new int[1 << Constants.LiteralContextBits];
+    // Distance sibling of _literalCtxTree: the context map composed with the tree offsets, so
+    // decoding a distance symbol costs one dependent load rather than a map lookup feeding an
+    // offset lookup.
+    private readonly int[] _distCtxTree = new int[1 << Constants.DistanceContextBits];
     private int _contextLookupOffset;
     private int _htreeCommandOffset;
     private int _distContextMapSliceOffset;
@@ -1695,7 +1699,20 @@ internal sealed class DecoderCore
         if (r != DecodeResult.Success) return r;
         _distContextMapSliceOffset = _blockTypeRb[5] << Constants.DistanceContextBits;
         _distHtreeIndex = _distContextMap[_distContextMapSliceOffset + _distanceContext];
+        PrepareDistanceDecoding();
         return DecodeResult.Success;
+    }
+
+    /// <summary>Composes the distance context map with the tree offsets for the current block type.</summary>
+    private void PrepareDistanceDecoding()
+    {
+        int[] offsets = _distanceGroup.HtreeOffsets;
+        if (offsets == null) return;
+        int slice = _distContextMapSliceOffset;
+        for (int c = 0; c < 1 << Constants.DistanceContextBits; ++c)
+        {
+            _distCtxTree[c] = offsets[_distContextMap[slice + c]];
+        }
     }
 
     // ------------------------------------------------------------------ ring buffer / output
@@ -2047,6 +2064,10 @@ internal sealed class DecoderCore
         ref uint distanceCodes = ref ArrayRef(_distanceGroup.Codes);
         ref int distHtrees = ref ArrayRef(_distanceGroup.HtreeOffsets);
         ref byte distCtxMap = ref Unsafe.Add(ref ArrayRef(_distContextMap), _distContextMapSliceOffset);
+        // Four reads on every entry to the loop, which is cheaper than hunting every site that can
+        // move the slice offset or rebuild the group's tables.
+        PrepareDistanceDecoding();
+        ref int distCtxTree = ref ArrayRef(_distCtxTree);
         ref byte distExtraBits = ref ArrayRef(_distExtraBits);
         ref int distOffset = ref ArrayRef(_distOffset);
         ref CommandLut.Entry cmdLut = ref ArrayRef(CommandLut.Table);
@@ -2079,6 +2100,7 @@ internal sealed class DecoderCore
             distanceCode = v.DistanceCode;
             distanceContext = v.Context;
             distHtreeIndex = Unsafe.Add(ref distCtxMap, distanceContext);
+            int distTreeOffset = Unsafe.Add(ref distCtxTree, distanceContext);
             i = v.InsertOffset + (int)ReadBits(v.InsertExtraBits, ref bitbuf, ref bitsleft);
             if (bitsleft < 24) Refill(ref input, ref bitbuf, ref bitsleft, ref inPos);
             copyLength = v.CopyOffset + (int)ReadBits(v.CopyExtraBits, ref bitbuf, ref bitsleft);
@@ -2159,7 +2181,7 @@ internal sealed class DecoderCore
                 }
                 // Unconditional: 56 bits cover the distance symbol (15) and its extra bits (24 plus postfix).
                 Refill(ref input, ref bitbuf, ref bitsleft, ref inPos);
-                int code = DecodeSymbol(ref Unsafe.Add(ref distanceCodes, Unsafe.Add(ref distHtrees, distHtreeIndex)), HuffmanTable.RootBits, Constants.HuffmanTableMask, ref bitbuf, ref bitsleft);
+                int code = DecodeSymbol(ref Unsafe.Add(ref distanceCodes, distTreeOffset), HuffmanTable.RootBits, Constants.HuffmanTableMask, ref bitbuf, ref bitsleft);
                 --blockLen2;
                 distanceContext = 0;
                 if ((code & ~0xF) == 0)
