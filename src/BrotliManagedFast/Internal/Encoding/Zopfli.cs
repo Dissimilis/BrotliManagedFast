@@ -259,6 +259,11 @@ internal sealed class ZopfliParser
     private const int LongCopyQuickStep = 16384;
     private const int MaxNumMatches = 128;         // 64 short + MaxTreeSearchDepth
 
+    // Per start position of one UpdateNodes call: the count, then (short code, first length, last length) per probe
+    // that relaxed nodes.
+    private const int ProbeRecordStride = 1 + 3 * Constants.NumDistanceShortCodes;
+    private readonly int[] _probeRecords = new int[8 * ProbeRecordStride];
+
     private static readonly int[] DistanceCacheIndex = { 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1 };
     private static readonly int[] DistanceCacheOffset = { 0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3 };
 
@@ -875,35 +880,59 @@ internal sealed class ZopfliParser
             ref float copyCostLastRow = ref Unsafe.Add(ref MemoryMarshal.GetReference(_copyCostLast.AsSpan()), inscode * 24);
             ref byte copyCode = ref MemoryMarshal.GetReference(CopyCodeTable.AsSpan());
             ref Node nodeAtPos = ref Unsafe.Add(ref MemoryMarshal.GetReference(_nodes.AsSpan()), pos);
-            int bestLen = minLen - 1;
             int j = 0;
-            for (; j < Constants.NumDistanceShortCodes && bestLen < maxLen; ++j)
+            // The short-code probes depend only on the start's four cached distances, and starts inside one literal
+            // run share them: a start whose cache an earlier one had replays that one's matches at its own cost.
+            int same = -1;
+            for (int q = 0; q < k; q++)
             {
-                long backward = (long)posdata.Cache(DistanceCacheIndex[j]) + DistanceCacheOffset[j];
-                if (backward <= 0 || backward > maxDistance) continue;
-                long prevPos = curPos - backward;
-                int prevIdx = (int)(prevPos - bufBase);
-                if (Unsafe.Add(ref cur, bestLen) != Unsafe.Add(ref bufRef, prevIdx + bestLen)) continue;
-                int len = BinaryTreeHasher.MatchLength(buf, prevIdx, curIdx, maxLen);
-                if (prevPos < 0) len = Math.Min(len, (int)-prevPos);   // prefix-dictionary bytes end at position 0
-                // The last distance's own symbol cost is in its table; any other short code pays its symbol here.
-                float distCost = j == 0 ? baseCost : baseCost + costDist[j];
-                ref float row = ref (j == 0 ? ref copyCostLastRow : ref copyCostRow);
-                for (int l = bestLen + 1; l <= len; ++l)
+                ref PosData other = ref queue.Get(q);
+                if (other.Cache0 == posdata.Cache0 && other.Cache1 == posdata.Cache1 && other.Cache2 == posdata.Cache2 && other.Cache3 == posdata.Cache3)
                 {
-                    int copycode = l < 2118 ? Unsafe.Add(ref copyCode, l) : 23;
-                    float cost = distCost + Unsafe.Add(ref row, copycode);
-                    ref Node target = ref Unsafe.Add(ref nodeAtPos, l);
-                    if (cost < target.Cost)
+                    same = q;
+                    break;
+                }
+            }
+            ref int records = ref Unsafe.Add(ref MemoryMarshal.GetReference(_probeRecords.AsSpan()), (same >= 0 ? same : k) * ProbeRecordStride);
+            if (same >= 0)
+            {
+                int n = records;
+                for (int r = 0; r < n; r++)
+                {
+                    int rj = Unsafe.Add(ref records, 1 + 3 * r);
+                    int from = Unsafe.Add(ref records, 2 + 3 * r);
+                    int to = Unsafe.Add(ref records, 3 + 3 * r);
+                    long backward = (long)posdata.Cache(DistanceCacheIndex[rj]) + DistanceCacheOffset[rj];
+                    result = UpdateShortCode(ref nodeAtPos, ref copyCode, rj == 0 ? baseCost : baseCost + costDist[rj],
+                        ref (rj == 0 ? ref copyCostLastRow : ref copyCostRow), from, to, backward, (uint)(((rj + 1) << 27) | (pos - start)), result);
+                }
+            }
+            else
+            {
+                int n = 0;
+                int bestLen = minLen - 1;
+                for (; j < Constants.NumDistanceShortCodes && bestLen < maxLen; ++j)
+                {
+                    long backward = (long)posdata.Cache(DistanceCacheIndex[j]) + DistanceCacheOffset[j];
+                    if (backward <= 0 || backward > maxDistance) continue;
+                    long prevPos = curPos - backward;
+                    int prevIdx = (int)(prevPos - bufBase);
+                    if (Unsafe.Add(ref cur, bestLen) != Unsafe.Add(ref bufRef, prevIdx + bestLen)) continue;
+                    int len = BinaryTreeHasher.MatchLength(buf, prevIdx, curIdx, maxLen);
+                    if (prevPos < 0) len = Math.Min(len, (int)-prevPos);   // prefix-dictionary bytes end at position 0
+                    if (len > bestLen)
                     {
-                        target.Length = (uint)(l | (9 << 25));
-                        target.Distance = (uint)backward;
-                        target.DcodeInsertLength = (uint)(((j + 1) << 27) | (pos - start));
-                        target.Cost = cost;
-                        if (l > result) result = l;
+                        Unsafe.Add(ref records, 1 + 3 * n) = j;
+                        Unsafe.Add(ref records, 2 + 3 * n) = bestLen + 1;
+                        Unsafe.Add(ref records, 3 + 3 * n) = len;
+                        n++;
+                        // The last distance's own symbol cost is in its table; any other short code pays its symbol here.
+                        result = UpdateShortCode(ref nodeAtPos, ref copyCode, j == 0 ? baseCost : baseCost + costDist[j],
+                            ref (j == 0 ? ref copyCostLastRow : ref copyCostRow), bestLen + 1, len, backward, (uint)(((j + 1) << 27) | (pos - start)), result);
+                        bestLen = len;
                     }
                 }
-                if (len > bestLen) bestLen = len;
+                records = n;
             }
             if (k >= 2) continue;
             {
@@ -935,6 +964,28 @@ internal sealed class ZopfliParser
                         }
                     }
                 }
+            }
+        }
+        return result;
+    }
+
+    /// <summary>Relaxes the nodes at lengths [<paramref name="from"/>, <paramref name="to"/>] from the current position with one short distance code.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int UpdateShortCode(ref Node nodeAtPos, ref byte copyCode, float distCost, ref float row, int from, int to, long backward,
+        uint dcodeInsert, int result)
+    {
+        for (int l = from; l <= to; ++l)
+        {
+            int copycode = l < 2118 ? Unsafe.Add(ref copyCode, l) : 23;
+            float cost = distCost + Unsafe.Add(ref row, copycode);
+            ref Node target = ref Unsafe.Add(ref nodeAtPos, l);
+            if (cost < target.Cost)
+            {
+                target.Length = (uint)(l | (9 << 25));
+                target.Distance = (uint)backward;
+                target.DcodeInsertLength = dcodeInsert;
+                target.Cost = cost;
+                if (l > result) result = l;
             }
         }
         return result;
