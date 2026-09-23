@@ -589,6 +589,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                     // readable position.
                     _head[i] = (int)Math.Max(e - drop, 0);
                 }
+                else if (!_q.Quick)
+                {
+                    // The greedy parser's table holds buffer indexes: they move with the buffer.
+                    _head[i] = e == int.MinValue || e < drop ? int.MinValue : (int)(e - drop);
+                }
                 else
                 {
                     _head[i] = e == int.MinValue || e < _bufBase ? int.MinValue : (int)(e - shift);
@@ -708,7 +713,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 uint cur = (uint)w;
                 ref int slot = ref Unsafe.Add(ref head, h);
                 int cand = slot;
-                slot = (int)pos;
+                slot = idx;
                 int nextIdx = idx + (skip++ >> 5);
                 ulong wNext = 0;
                 int hNext = 0;
@@ -727,18 +732,24 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 }
                 // 1. The table candidate. Live entries are stream positions inside the buffer (Slide clears the
                 //    rest), so the only remaining condition is the window distance, tested after the tag matched.
-                c = cand;
+                // Table entries are buffer indexes of stream positions (never the prefix dictionary).
                 if (cand != int.MinValue)
                 {
-                    ci = (int)(c - bufBase);
+                    ci = cand;
                     uint tag = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, ci));
                     if (!BitConverter.IsLittleEndian) tag = BinaryPrimitives.ReverseEndianness(tag);
-                    if (tag == cur && pos - c <= maxBackward) goto Match;
+                    if (tag == cur && idx - ci <= maxBackward)
+                    {
+                        pos = idx + bufBase;
+                        c = ci + bufBase;
+                        goto Match;
+                    }
                 }
                 // 2. The prefix dictionary.
                 if (haveDict)
                 {
                     int dc = _dictHead[h];
+                    pos = idx + bufBase;
                     if (dc != int.MinValue && Index(dc) >= 0 && Read32(buf, Index(dc)) == cur
                         && DistanceFor(pos, dc) is > 0 and var dd && dd <= _maxCodableDistance)
                     {
@@ -750,7 +761,6 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 // Miss: the reference ramp, one byte per lookup for 32 lookups, then two, and so on.
                 if (nextIdx > interiorEnd) { idx = nextIdx; pos = idx + bufBase; break; }
                 idx = nextIdx;
-                pos = idx + bufBase;
                 w = wNext;
                 h = hNext;
                 continue;
@@ -769,11 +779,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                     int fastLimit = Math.Min(limit, interiorEnd - idx + 1);   // idx + k <= interiorEnd
                     for (; k < fastLimit; k++)
                     {
-                        Unsafe.Add(ref head, HashGreedy(Read64(ref bufRef, idx + k), shift64)) = (int)(pos + k);
+                        Unsafe.Add(ref head, HashGreedy(Read64(ref bufRef, idx + k), shift64)) = idx + k;
                     }
                     for (; k < limit; k++)
                     {
-                        if (idx + k + MinMatch <= endIdx) Unsafe.Add(ref head, HashGreedy(WordAt(ref bufRef, idx + k, endIdx), shift64)) = (int)(pos + k);
+                        if (idx + k + MinMatch <= endIdx) Unsafe.Add(ref head, HashGreedy(WordAt(ref bufRef, idx + k, endIdx), shift64)) = idx + k;
                     }
                     pos += len;
                     idx += len;
@@ -793,11 +803,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             int h = HashGreedy(w, shift64);
             ref int slot = ref Unsafe.Add(ref head, h);
             int cand = slot;
-            slot = (int)pos;
-            c = cand;
+            slot = idx;
             if (cand != int.MinValue)
             {
-                ci = (int)(c - bufBase);
+                ci = cand;
+                c = ci + bufBase;
                 uint tag = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, ci));
                 if (!BitConverter.IsLittleEndian) tag = BinaryPrimitives.ReverseEndianness(tag);
                 if (tag == cur && pos - c <= maxBackward) goto TailMatch;
@@ -824,7 +834,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 int limit = Math.Min(len, InsertLimit);
                 for (int k = 1; k < limit; k++)
                 {
-                    if (idx + k + MinMatch <= endIdx) Unsafe.Add(ref head, HashGreedy(WordAt(ref bufRef, idx + k, endIdx), shift64)) = (int)(pos + k);
+                    if (idx + k + MinMatch <= endIdx) Unsafe.Add(ref head, HashGreedy(WordAt(ref bufRef, idx + k, endIdx), shift64)) = idx + k;
                 }
                 pos += len;
                 insertStart = pos;
