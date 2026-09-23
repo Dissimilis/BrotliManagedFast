@@ -1789,7 +1789,13 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             ref uint cmdCodes = ref MemoryMarshal.GetReference(_cmdCode.AsSpan());
             ref uint distCodes = ref MemoryMarshal.GetReference(_distCode.AsSpan());
             ref Command commands = ref MemoryMarshal.GetReference(_commands.AsSpan());
-            long bitPos = _writer.BitPosition;
+            // Bits gather in a register and are stored eight bytes at a time, advancing by whole bytes: no write
+            // reads back the byte the previous one stored, so the writes do not form a dependency chain through
+            // memory. The byte at the position is zero above it by the writer's invariant.
+            long bitPos0 = _writer.BitPosition;
+            int bytePos = (int)(bitPos0 >> 3);
+            int accBits = (int)(bitPos0 & 7);
+            ulong acc = Unsafe.Add(ref storage, bytePos);
             int numCommands = _numCommands;
             for (int c = 0; c < numCommands; c++)
             {
@@ -1797,22 +1803,73 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 int cmdCode = cmd.CmdPrefix;
                 ref readonly CommandLut.Entry lut = ref CommandLut.Table[cmdCode];
                 uint cc = Unsafe.Add(ref cmdCodes, cmdCode);
-                bitPos = BitWriter.Put(ref storage, bitPos, (int)(cc >> 16), cc & 0xFFFF);
                 int copyLen = cmd.CopyLength == 0 ? 4 : cmd.CopyLenCode;
                 ulong insExtra = (ulong)(cmd.InsertLength - lut.InsertOffset);
                 ulong copyExtra = (ulong)(copyLen - lut.CopyOffset);
-                bitPos = BitWriter.Put(ref storage, bitPos, lut.InsertExtraBits + lut.CopyExtraBits, (copyExtra << lut.InsertExtraBits) | insExtra);
-                if (cmd.InsertLength != 0) bitPos = BitWriter.PutLiterals(ref storage, bitPos, ref bufRef, pos, cmd.InsertLength, ref litCode);
-                pos += cmd.InsertLength;
+                int depth = (int)(cc >> 16);
+                int extraBits = lut.InsertExtraBits + lut.CopyExtraBits;
+                ulong extra = (copyExtra << lut.InsertExtraBits) | insExtra;
+                // accBits is at most 7 here, so a write of up to 56 bits fits.
+                if (depth + extraBits <= 56)
+                {
+                    acc |= (((extra << depth) | (cc & 0xFFFF)) << accBits);
+                    accBits += depth + extraBits;
+                }
+                else
+                {
+                    acc |= (ulong)(cc & 0xFFFF) << accBits;
+                    accBits += depth;
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                    bytePos += accBits >> 3;
+                    acc >>= accBits & ~7;
+                    accBits &= 7;
+                    acc |= extra << accBits;
+                    accBits += extraBits;
+                }
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                bytePos += accBits >> 3;
+                acc = (accBits >> 3) == 8 ? 0 : acc >> (accBits & ~7);
+                accBits &= 7;
+                int insertLength = cmd.InsertLength;
+                if (insertLength != 0)
+                {
+                    // At most 15 bits per literal, flushed four bytes at a time.
+                    ref byte lit = ref Unsafe.Add(ref bufRef, pos);
+                    for (int j = 0; j < insertLength; j++)
+                    {
+                        uint lc = Unsafe.Add(ref litCode, Unsafe.Add(ref lit, j));
+                        acc |= (ulong)(lc & 0xFFFF) << accBits;
+                        accBits += (int)(lc >> 16);
+                        if (accBits >= 32)
+                        {
+                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                            bytePos += 4;
+                            acc >>= 32;
+                            accBits -= 32;
+                        }
+                    }
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                    bytePos += accBits >> 3;
+                    acc >>= accBits & ~7;
+                    accBits &= 7;
+                }
+                pos += insertLength;
                 if (cmd.CopyLength != 0 && cmdCode >= 128)
                 {
                     // Distance prefix and its extra bits in one write (at most 15 + 30 bits).
                     uint dc = Unsafe.Add(ref distCodes, cmd.DistPrefix & 0x3FF);
-                    int depth = (int)(dc >> 16);
-                    bitPos = BitWriter.Put(ref storage, bitPos, depth + (cmd.DistPrefix >> 10), ((ulong)cmd.DistExtra << depth) | (dc & 0xFFFF));
+                    int ddepth = (int)(dc >> 16);
+                    acc |= (((ulong)cmd.DistExtra << ddepth) | (dc & 0xFFFF)) << accBits;
+                    accBits += ddepth + (cmd.DistPrefix >> 10);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                    bytePos += accBits >> 3;
+                    acc >>= accBits & ~7;
+                    accBits &= 7;
                 }
                 pos += cmd.CopyLen;
             }
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+            long bitPos = ((long)bytePos << 3) + accBits;
             _writer.SetBitPosition(bitPos);
         }
         if (isLast) _writer.JumpToByteBoundary();
