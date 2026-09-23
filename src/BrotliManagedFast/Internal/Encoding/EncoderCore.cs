@@ -88,20 +88,44 @@ internal struct GreedyProbeLast : IGreedyMode
     public bool ProbeLast => true;
 }
 
-/// <summary>Whether the bucket hasher keys on five bytes rather than four, as a type argument.</summary>
+/// <summary>
+/// The bucket hasher's key, as a type argument: five bytes, or four with or without slot tags (the slots per bucket
+/// when tagged, so the tag compare is unrolled for the width).
+/// </summary>
 internal interface IBucketHash
 {
     bool FiveBytes { get; }
+    int TagSlots { get; }
 }
 
 internal struct BucketHash4 : IBucketHash
 {
     public bool FiveBytes => false;
+    public int TagSlots => 0;
+}
+
+internal struct BucketHash4Tag16 : IBucketHash
+{
+    public bool FiveBytes => false;
+    public int TagSlots => 16;
+}
+
+internal struct BucketHash4Tag32 : IBucketHash
+{
+    public bool FiveBytes => false;
+    public int TagSlots => 32;
+}
+
+internal struct BucketHash4Tag64 : IBucketHash
+{
+    public bool FiveBytes => false;
+    public int TagSlots => 64;
 }
 
 internal struct BucketHash5 : IBucketHash
 {
     public bool FiveBytes => true;
+    public int TagSlots => 0;
 }
 
 /// <summary>Keys the quick parser probes per search, as a type argument so the count is a JIT constant.</summary>
@@ -450,9 +474,10 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         _bucketHashChosen = true;
         _bucketHashFive = LooksLikeText(_buf, Index(start), length);
         // Binary data fills its buckets with candidates that share only the bucket: 22 to 28 percent of a DLL's are
-        // true four-byte matches. Tags cut its walk to a third at qualities 5 and 6; from 7 on, where buckets hold 64
-        // slots and more, a map tile (60 percent true) lost more than the DLL gained.
-        if (!_bucketHashFive && _slotBits <= 5 && TagsAccelerated)
+        // true four-byte matches, where tags cut the walk to a third. They pay only once the buckets are crowded, so
+        // only for inputs of at least 16 positions per bucket (or of unknown size): a 286 KB map tile, 60 percent
+        // true, lost 5 to 16 percent with them.
+        if (!_bucketHashFive && _slotBits <= 6 && TagsAccelerated && (_sizeHint <= 0 || _sizeHint >= 16L << _q.BucketBits))
         {
             _tags = ArrayPool<byte>.Shared.Rent((1 << (_q.BucketBits + _slotBits)) + 64);
             _tagBase = AlignmentOffset(_tags);
@@ -801,7 +826,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         ushort n = _bucketNum[h];
         int slot = (h << _slotBits) + (n & _slotMask);
         _buckets[slot] = (int)vpos;
-        if (!default(THash).FiveBytes && _tags.Length != 0) _tags[_tagBase + slot] = (byte)(key >> (_hashShift - 8));
+        if (default(THash).TagSlots != 0) _tags[_tagBase + slot] = (byte)(key >> (_hashShift - 8));
         _bucketNum[h] = (ushort)(n + 1);
     }
 
@@ -1112,7 +1137,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 {
                     System.Runtime.Intrinsics.X86.Sse.Prefetch0(bp);
                 }
-                if (!default(THash).FiveBytes && _tags.Length != 0)
+                if (default(THash).TagSlots != 0)
                 {
                     fixed (byte* tp = &_tags[_tagBase + (h << _slotBits)])
                     {
@@ -1154,9 +1179,9 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         int slots = Math.Min(n, 1 << _slotBits);
         ref int bucket = ref Unsafe.Add(ref MemoryMarshal.GetReference(_buckets.AsSpan()), h << _slotBits);
         ref byte bufRef = ref bufRef0;
-        if (!default(THash).FiveBytes && _tags.Length != 0)
+        if (default(THash).TagSlots != 0)
         {
-            TaggedSearch(ref bucket, h, (byte)(key >> (_hashShift - 8)), n, vpos, idx, cur, maxLen, minCand, ref bestLen, ref bestDist, ref bestScore);
+            TaggedSearch<THash>(ref bucket, h, (byte)(key >> (_hashShift - 8)), n, vpos, idx, cur, maxLen, minCand, ref bestLen, ref bestDist, ref bestScore);
             slots = 0;
         }
         // Newest-first: the byte-at-bestLen filter below relies on the nearest equal-length candidate coming first.
@@ -1236,15 +1261,15 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     /// first, the order and the candidates of the plain walk minus the ones that cannot match.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void TaggedSearch(ref int bucket, int h, byte tag, int n, long vpos, int idx, uint cur, int maxLen, long minCand,
-        ref int bestLen, ref int bestDist, ref int bestScore)
+    private void TaggedSearch<THash>(ref int bucket, int h, byte tag, int n, long vpos, int idx, uint cur, int maxLen, long minCand,
+        ref int bestLen, ref int bestDist, ref int bestScore) where THash : struct, IBucketHash
     {
-        int w = 1 << _slotBits;
+        int w = default(THash).TagSlots;
         int rot = n & (w - 1);
         ref byte tags = ref Unsafe.Add(ref MemoryMarshal.GetReference(_tags.AsSpan()), _tagBase + (h << _slotBits));
         ulong m = TagMask(ref tags, w, tag);
         // Rotate so bit b stands for slot (b + rot) mod w: the oldest slot at bit 0, the newest at bit w - 1.
-        ulong r = ((m >> rot) | (m << (w - rot))) & ((1UL << w) - 1);
+        ulong r = w == 64 ? (m >> rot) | (m << ((64 - rot) & 63)) : ((m >> rot) | (m << (w - rot))) & ((1UL << w) - 1);
         // Fewer inserts than slots: only the newest n slots have been written.
         if (n < w) r &= ~((1UL << (w - n)) - 1);
         ref byte bufRef = ref MemoryMarshal.GetReference(_buf.AsSpan());
@@ -1294,7 +1319,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         }
     }
 
-    /// <summary>Bit s set when tags[s] equals <paramref name="tag"/>, for s below <paramref name="w"/> (16 or 32).</summary>
+    /// <summary>Bit s set when tags[s] equals <paramref name="tag"/>, for s below <paramref name="w"/> (16, 32 or 64).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong TagMask(ref byte tags, int w, byte tag)
     {
@@ -1302,9 +1327,20 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         if (Vector128.IsHardwareAccelerated)
         {
             Vector128<byte> t = Vector128.Create(tag);
-            ulong lo = Vector128.Equals(Vector128.LoadUnsafe(ref tags), t).ExtractMostSignificantBits();
-            if (w == 16) return lo;
-            return lo | ((ulong)Vector128.Equals(Vector128.LoadUnsafe(ref tags, 16), t).ExtractMostSignificantBits() << 16);
+            if (w == 16) return Vector128.Equals(Vector128.LoadUnsafe(ref tags), t).ExtractMostSignificantBits();
+            if (Vector256.IsHardwareAccelerated)
+            {
+                Vector256<byte> t2 = Vector256.Create(tag);
+                ulong lo = Vector256.Equals(Vector256.LoadUnsafe(ref tags), t2).ExtractMostSignificantBits();
+                if (w == 32) return lo;
+                return lo | ((ulong)Vector256.Equals(Vector256.LoadUnsafe(ref tags, 32), t2).ExtractMostSignificantBits() << 32);
+            }
+            ulong mask = 0;
+            for (int k = 0; k < w; k += 16)
+            {
+                mask |= (ulong)Vector128.Equals(Vector128.LoadUnsafe(ref tags, (nuint)k), t).ExtractMostSignificantBits() << k;
+            }
+            return mask;
         }
 #endif
         ulong result = 0;
@@ -1952,7 +1988,10 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         {
             if (!_bucketHashChosen) ChooseBucketHash(start, length);
             if (_bucketHashFive) FindCommands<BucketHash5>(end);
-            else FindCommands<BucketHash4>(end);
+            else if (_tags.Length == 0) FindCommands<BucketHash4>(end);
+            else if (_slotBits == 4) FindCommands<BucketHash4Tag16>(end);
+            else if (_slotBits == 5) FindCommands<BucketHash4Tag32>(end);
+            else FindCommands<BucketHash4Tag64>(end);
         }
         else if (_q.Quick)
         {
