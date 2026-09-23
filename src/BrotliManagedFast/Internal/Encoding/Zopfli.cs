@@ -127,7 +127,9 @@ internal sealed class BinaryTreeHasher
         bool shouldReroot = maxLength >= MaxTreeCompLength;
         uint key = Hash(data, curIdx);
         int[] buckets = _buckets;
-        int[] forest = _forest;
+        // The forest holds two entries for each of the _windowMask + 1 slots and every index below is
+        // 2 * (position & _windowMask) or one more, so the accesses need no bounds checks.
+        ref int forest = ref MemoryMarshal.GetReference(_forest.AsSpan());
         ref byte dataRef = ref MemoryMarshal.GetReference(data.AsSpan());
         int prev = buckets[key];
         int nodeLeft = 2 * (int)(cur & _windowMask);
@@ -145,8 +147,8 @@ internal sealed class BinaryTreeHasher
             {
                 if (shouldReroot)
                 {
-                    forest[nodeLeft] = Invalid;
-                    forest[nodeRight] = Invalid;
+                    Unsafe.Add(ref forest, nodeLeft) = Invalid;
+                    Unsafe.Add(ref forest, nodeRight) = Invalid;
                 }
                 break;
             }
@@ -165,24 +167,24 @@ internal sealed class BinaryTreeHasher
             {
                 if (shouldReroot)
                 {
-                    forest[nodeLeft] = forest[2 * (int)(prev & _windowMask)];
-                    forest[nodeRight] = forest[2 * (int)(prev & _windowMask) + 1];
+                    Unsafe.Add(ref forest, nodeLeft) = Unsafe.Add(ref forest, 2 * (int)(prev & _windowMask));
+                    Unsafe.Add(ref forest, nodeRight) = Unsafe.Add(ref forest, 2 * (int)(prev & _windowMask) + 1);
                 }
                 break;
             }
             if (Unsafe.Add(ref dataRef, curIdx + len) > Unsafe.Add(ref dataRef, prevIdx + len))
             {
                 bestLenLeft = len;
-                if (shouldReroot) forest[nodeLeft] = prev;
+                if (shouldReroot) Unsafe.Add(ref forest, nodeLeft) = prev;
                 nodeLeft = 2 * (int)(prev & _windowMask) + 1;
-                prev = forest[nodeLeft];
+                prev = Unsafe.Add(ref forest, nodeLeft);
             }
             else
             {
                 bestLenRight = len;
-                if (shouldReroot) forest[nodeRight] = prev;
+                if (shouldReroot) Unsafe.Add(ref forest, nodeRight) = prev;
                 nodeRight = 2 * (int)(prev & _windowMask);
-                prev = forest[nodeRight];
+                prev = Unsafe.Add(ref forest, nodeRight);
             }
         }
         return added;
