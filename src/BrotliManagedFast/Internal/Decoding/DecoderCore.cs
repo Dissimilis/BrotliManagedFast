@@ -1924,14 +1924,14 @@ internal sealed class DecoderCore
     private static void CopyWithin(ref byte rb, int pos, int distance, int len)
     {
 #if NET7_0_OR_GREATER
-        ref byte dst = ref Unsafe.Add(ref rb, pos);
-        ref byte src = ref Unsafe.Add(ref rb, pos - distance);
+        ref byte dst = ref Unsafe.Add(ref rb, (nuint)(uint)pos);
+        ref byte src = ref Unsafe.Add(ref rb, (nuint)(uint)(pos - distance));
         if (distance >= 16)
         {
             int k = 0;
             do
             {
-                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, k), Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref src, k)));
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, (nuint)(uint)k), Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref src, (nuint)(uint)k)));
                 k += 16;
             } while (k < len);
             return;
@@ -1996,7 +1996,7 @@ internal sealed class DecoderCore
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void Refill(ref byte input, ref ulong bitbuf, ref int bitsleft, ref int inPos)
     {
-        ulong v = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref input, inPos));
+        ulong v = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref input, (nuint)(uint)inPos));
         if (!BitConverter.IsLittleEndian) v = BinaryPrimitives.ReverseEndianness(v);
         bitbuf |= v << bitsleft;
         inPos += (63 - bitsleft) >> 3;
@@ -2007,12 +2007,14 @@ internal sealed class DecoderCore
     private static int DecodeSymbol(ref uint root, int rootBits, uint rootMask, ref ulong bitbuf, ref int bitsleft)
     {
         uint bits = (uint)bitbuf;
-        uint e = Unsafe.Add(ref root, (int)(bits & rootMask));
+        // Table offsets are unsigned: they widen for free, where an int would be sign-extended on the symbol's
+        // dependent chain.
+        uint e = Unsafe.Add(ref root, (nuint)(bits & rootMask));
         int len = (int)(e >> 16);
         if (len > rootBits)
         {
             int nbits = len - rootBits;
-            e = Unsafe.Add(ref root, (int)(bits & rootMask) + (int)(e & 0xFFFF) + (int)((bits >> rootBits) & ((1u << nbits) - 1)));
+            e = Unsafe.Add(ref root, (nuint)((bits & rootMask) + (e & 0xFFFF) + ((bits >> rootBits) & ((1u << nbits) - 1))));
             len = rootBits + (int)(e >> 16);
         }
         bitbuf >>= len;
@@ -2082,7 +2084,7 @@ internal sealed class DecoderCore
         // A type argument rather than the field: each literal mode gets its own compiled loop, so dynamic PGO
         // cannot lay out the context-modelled path as cold because the first streams it saw had one context.
         bool trivial = default(TMode).Trivial;
-        ref uint literalRoot = ref Unsafe.Add(ref literalCodes, _literalHtreeOffset);
+        ref uint literalRoot = ref Unsafe.Add(ref literalCodes, (nuint)(uint)_literalHtreeOffset);
         ref byte lut1 = ref Unsafe.Add(ref MemoryMarshal.GetReference(ContextLookup.Table), _contextLookupOffset);
         ref byte lut2 = ref Unsafe.Add(ref lut1, 256);
         ref int litCtxTree = ref ArrayRef(_literalCtxTree);
@@ -2105,11 +2107,11 @@ internal sealed class DecoderCore
             // the copy extra bits need a second one only after a long symbol plus long insert.
             Refill(ref input, ref bitbuf, ref bitsleft, ref inPos);
             int cmdCode = DecodeSymbol(ref commandRoot, cmdRootBits, cmdRootMask, ref bitbuf, ref bitsleft);
-            ref CommandLut.Entry v = ref Unsafe.Add(ref cmdLut, cmdCode);
+            ref CommandLut.Entry v = ref Unsafe.Add(ref cmdLut, (nuint)(uint)cmdCode);
             distanceCode = v.DistanceCode;
             distanceContext = v.Context;
-            distHtreeIndex = Unsafe.Add(ref distCtxMap, distanceContext);
-            int distTreeOffset = Unsafe.Add(ref distCtxTree, distanceContext);
+            distHtreeIndex = Unsafe.Add(ref distCtxMap, (nuint)(uint)distanceContext);
+            int distTreeOffset = Unsafe.Add(ref distCtxTree, (nuint)(uint)distanceContext);
             i = v.InsertOffset + (int)ReadBits(v.InsertExtraBits, ref bitbuf, ref bitsleft);
             if (bitsleft < 24) Refill(ref input, ref bitbuf, ref bitsleft, ref inPos);
             copyLength = v.CopyOffset + (int)ReadBits(v.CopyExtraBits, ref bitbuf, ref bitsleft);
@@ -2134,22 +2136,22 @@ internal sealed class DecoderCore
                         do
                         {
                             if (bitsleft < 16) Refill(ref input, ref bitbuf, ref bitsleft, ref inPos);
-                            Unsafe.Add(ref rb, pos) = (byte)DecodeSymbol(ref literalRoot, litRootBits, litRootMask, ref bitbuf, ref bitsleft);
+                            Unsafe.Add(ref rb, (nuint)(uint)pos) = (byte)DecodeSymbol(ref literalRoot, litRootBits, litRootMask, ref bitbuf, ref bitsleft);
                             pos++;
                         } while (pos < end);
                     }
                     else
                     {
-                        byte p1 = Unsafe.Add(ref rb, (pos - 1) & ringBufferMask);
-                        byte p2 = Unsafe.Add(ref rb, (pos - 2) & ringBufferMask);
+                        byte p1 = Unsafe.Add(ref rb, (nuint)(uint)((pos - 1) & ringBufferMask));
+                        byte p2 = Unsafe.Add(ref rb, (nuint)(uint)((pos - 2) & ringBufferMask));
                         do
                         {
-                            int context = Unsafe.Add(ref lut1, p1) | Unsafe.Add(ref lut2, p2);
-                            ref uint root = ref Unsafe.Add(ref literalCodes, Unsafe.Add(ref litCtxTree, context));
+                            int context = Unsafe.Add(ref lut1, (nuint)(uint)p1) | Unsafe.Add(ref lut2, (nuint)(uint)p2);
+                            ref uint root = ref Unsafe.Add(ref literalCodes, (nuint)(uint)Unsafe.Add(ref litCtxTree, (nuint)(uint)context));
                             if (bitsleft < 16) Refill(ref input, ref bitbuf, ref bitsleft, ref inPos);
                             p2 = p1;
                             p1 = (byte)DecodeSymbol(ref root, litRootBits, litRootMask, ref bitbuf, ref bitsleft);
-                            Unsafe.Add(ref rb, pos) = p1;
+                            Unsafe.Add(ref rb, (nuint)(uint)pos) = p1;
                             pos++;
                         } while (pos < end);
                     }
@@ -2190,7 +2192,7 @@ internal sealed class DecoderCore
                 }
                 // Unconditional: 56 bits cover the distance symbol (15) and its extra bits (24 plus postfix).
                 Refill(ref input, ref bitbuf, ref bitsleft, ref inPos);
-                int code = DecodeSymbol(ref Unsafe.Add(ref distanceCodes, distTreeOffset), HuffmanTable.RootBits, Constants.HuffmanTableMask, ref bitbuf, ref bitsleft);
+                int code = DecodeSymbol(ref Unsafe.Add(ref distanceCodes, (nuint)(uint)distTreeOffset), HuffmanTable.RootBits, Constants.HuffmanTableMask, ref bitbuf, ref bitsleft);
                 --blockLen2;
                 distanceContext = 0;
                 if ((code & ~0xF) == 0)
@@ -2214,8 +2216,8 @@ internal sealed class DecoderCore
                 }
                 else
                 {
-                    int nbits = Unsafe.Add(ref distExtraBits, code);
-                    distanceCode = (int)((uint)Unsafe.Add(ref distOffset, code) + (ReadBits(nbits, ref bitbuf, ref bitsleft) << postfixBits));
+                    int nbits = Unsafe.Add(ref distExtraBits, (nuint)(uint)code);
+                    distanceCode = (int)((uint)Unsafe.Add(ref distOffset, (nuint)(uint)code) + (ReadBits(nbits, ref bitbuf, ref bitsleft) << postfixBits));
                 }
             }
             if (maxDistance != maxBackward)
