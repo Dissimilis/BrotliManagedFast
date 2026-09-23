@@ -29,10 +29,13 @@ internal readonly struct QualityParams
     public readonly int ZopfliCandidates;   // command start positions expanded per position
     public readonly int ZopfliPasses; // shortest-path passes (the second uses the first pass's statistics)
     public readonly int ZopfliLastPassCandidates;   // command start positions per position in a third or later final pass
+    public readonly int BinarySlotBits;   // bucket hasher: SlotBits for binary data, when shallower (0 = SlotBits)
 
     public QualityParams(int hashBits, int chainDepth, bool lazy, int niceLength, int blockBits, int hashStep, int bucketBits = 0, int slotBits = 0, int sweep = 0,
-        bool zopfli = false, int zopfliLen = 0, int zopfliCandidates = 0, int zopfliPasses = 0, int zopfliLastPassCandidates = 0)
+        bool zopfli = false, int zopfliLen = 0, int zopfliCandidates = 0, int zopfliPasses = 0, int zopfliLastPassCandidates = 0,
+        int binarySlotBits = 0)
     {
+        BinarySlotBits = binarySlotBits;
         HashBits = hashBits; ChainDepth = chainDepth; Lazy = lazy; NiceLength = niceLength; BlockBits = blockBits; HashStep = hashStep;
         BucketBits = bucketBits; SlotBits = slotBits; Sweep = sweep;
         Zopfli = zopfli; ZopfliLen = zopfliLen; ZopfliCandidates = zopfliCandidates; ZopfliPasses = zopfliPasses;
@@ -60,7 +63,9 @@ internal readonly struct QualityParams
         5 => new QualityParams(17, 32, true, 96, 16, 1, 16, 4),
         6 => new QualityParams(18, 48, true, 128, 16, 1, 15, 5),
         7 => new QualityParams(18, 64, true, 192, 18, 1, 15, 6),
-        8 => new QualityParams(18, 128, true, 256, 17, 1, 15, 7),
+        // Binary data at 8 walks 64 slots, not 128: they bought a DLL 0.16 percent and a map tile nothing, for 1.7
+        // times the encode time. Text keeps the depth, which is where its ratio comes from.
+        8 => new QualityParams(18, 128, true, 256, 17, 1, 15, 7, binarySlotBits: 6),
         9 => new QualityParams(18, 256, true, 512, 18, 1, 15, 8),
         // Qualities 10 and 11 run the shortest-path parser over a binary-tree hasher and split the metablock
         // into blocks with per-context histograms; 10 expands one command start per position and takes the
@@ -221,8 +226,8 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     private byte[] _tags = Array.Empty<byte>();
     // Offset of the first tag in _tags that starts a cache line, so a bucket's tags never straddle two.
     private int _tagBase;
-    private readonly int _slotBits;
-    private readonly int _slotMask;
+    private int _slotBits;
+    private int _slotMask;
     // Prefix dictionary positions get their own tables so stream positions cannot evict them:
     // a head table for the greedy parser and buckets for the bucket hasher.
     private int[] _dictHead;
@@ -474,6 +479,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     {
         _bucketHashChosen = true;
         _bucketHashFive = LooksLikeText(_buf, Index(start), length);
+        if (!_bucketHashFive && _q.BinarySlotBits != 0)
+        {
+            _slotBits = _q.BinarySlotBits;
+            _slotMask = (1 << _slotBits) - 1;
+        }
         // Binary data fills its buckets with candidates that share only the bucket: 22 to 28 percent of a DLL's are
         // true four-byte matches, where tags cut the walk to a third. They pay only once the buckets are crowded, so
         // only for inputs of at least 16 positions per bucket (or of unknown size): a 286 KB map tile, 60 percent
