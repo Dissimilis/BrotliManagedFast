@@ -1094,34 +1094,45 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
 
 
     /// <summary>Returns the short distance code for <paramref name="distance"/> if one applies (0..15), else -1.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int ShortCode(int distance)
     {
-        int usable = _concatenable ? Math.Min(_distPushed, 4) : 4;
+        if (_concatenable) return ShortCodeConcatenable(distance);
+        // The reference's ComputeDistanceCode: the last two distances exactly, then within three of either, then
+        // the older two. Two range tests replace twelve comparisons.
+        int[] c = _distCache;
+        int c0 = c[0];
+        int c1 = c[1];
+        if (distance == c0) return 0;
+        if (distance == c1) return 1;
+        uint offset0 = (uint)(distance + 3 - c0);
+        if (offset0 < 7) return (int)((0x9750468u >> (int)(4 * offset0)) & 0xF);
+        uint offset1 = (uint)(distance + 3 - c1);
+        if (offset1 < 7) return (int)((0xFDB1ACEu >> (int)(4 * offset1)) & 0xF);
+        if (distance == c[2]) return 2;
+        if (distance == c[3]) return 3;
+        return -1;
+    }
+
+    /// <summary>A concatenable fragment may use only the cache entries it pushed itself.</summary>
+    private int ShortCodeConcatenable(int distance)
+    {
+        int usable = Math.Min(_distPushed, 4);
         int[] c = _distCache;
         if (usable >= 1 && distance == c[0]) return 0;
         if (usable >= 2 && distance == c[1]) return 1;
-        if (usable >= 3 && distance == c[2]) return 2;
-        if (usable >= 4 && distance == c[3]) return 3;
         if (usable >= 1)
         {
-            int d = distance - c[0];
-            if (d == -1) return 4;
-            if (d == 1) return 5;
-            if (d == -2) return 6;
-            if (d == 2) return 7;
-            if (d == -3) return 8;
-            if (d == 3) return 9;
+            uint offset0 = (uint)(distance + 3 - c[0]);
+            if (offset0 < 7) return (int)((0x9750468u >> (int)(4 * offset0)) & 0xF);
         }
         if (usable >= 2)
         {
-            int d = distance - c[1];
-            if (d == -1) return 10;
-            if (d == 1) return 11;
-            if (d == -2) return 12;
-            if (d == 2) return 13;
-            if (d == -3) return 14;
-            if (d == 3) return 15;
+            uint offset1 = (uint)(distance + 3 - c[1]);
+            if (offset1 < 7) return (int)((0xFDB1ACEu >> (int)(4 * offset1)) & 0xF);
         }
+        if (usable >= 3 && distance == c[2]) return 2;
+        if (usable >= 4 && distance == c[3]) return 3;
         return -1;
     }
 
