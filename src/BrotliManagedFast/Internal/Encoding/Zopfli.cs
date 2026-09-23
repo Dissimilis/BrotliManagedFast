@@ -338,6 +338,13 @@ internal sealed class ZopfliParser
     private int _distanceHistogramSize;
     private float[] _literalCosts = Array.Empty<float>();
     private float _minCostCmd;
+    /// <summary>
+    /// Per pass, for every insert code (row) and copy code (column): the copy extra bits plus the cost of the command
+    /// symbol, for explicit distances, and for the last distance (which adds the cost of distance symbol 0 when the
+    /// command has no implicit-distance form). The length loops then cost one load and one add per length.
+    /// </summary>
+    private readonly float[] _copyCost = new float[24 * 24];
+    private readonly float[] _copyCostLast = new float[24 * 24];
     private int _numBytes;
     private readonly uint[] _histoLiteral = new uint[Constants.NumLiteralSymbols];
     private readonly uint[] _histoCmd = new uint[Constants.NumCommandSymbols];
@@ -538,6 +545,7 @@ internal sealed class ZopfliParser
         float minCost = Infinity;
         for (int i = 0; i < Constants.NumCommandSymbols; ++i) minCost = Math.Min(minCost, _costCmd[i]);
         _minCostCmd = minCost;
+        BuildCopyCosts();
         float[] lc = _literalCosts;
         float carry = 0f;
         int start = (int)(position - bufBase);
@@ -566,6 +574,22 @@ internal sealed class ZopfliParser
         for (int i = 0; i < Constants.NumCommandSymbols; ++i) _costCmd[i] = FastLog2(11 + i);
         for (int i = 0; i < _distanceHistogramSize; ++i) _costDist[i] = FastLog2(20 + i);
         _minCostCmd = FastLog2(11);
+        BuildCopyCosts();
+    }
+
+    private void BuildCopyCosts()
+    {
+        float lastDistance = _costDist[0];
+        for (int ins = 0; ins < 24; ins++)
+        {
+            for (int copy = 0; copy < 24; copy++)
+            {
+                int cmd = CombineTable[ins * 24 + copy];
+                _copyCost[ins * 24 + copy] = CopyExtraTable[copy] + _costCmd[cmd];
+                int cmdLast = CombineTableLast[ins * 24 + copy];
+                _copyCostLast[ins * 24 + copy] = CopyExtraTable[copy] + _costCmd[cmdLast] + (cmdLast < 128 ? 0f : lastDistance);
+            }
+        }
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -834,11 +858,9 @@ internal sealed class ZopfliParser
             int inscode = InsertCode(pos - start);
             float startCostDiff = posdata.CostDiff;
             float baseCost = startCostDiff + InsertExtraTable[inscode] + LiteralCosts(0, pos);
-            ref ushort combine = ref MemoryMarshal.GetReference(CombineTable.AsSpan());
-            ref ushort combineLast = ref MemoryMarshal.GetReference(CombineTableLast.AsSpan());
-            ref byte copyExtra = ref MemoryMarshal.GetReference(CopyExtraTable.AsSpan());
+            ref float copyCostRow = ref Unsafe.Add(ref MemoryMarshal.GetReference(_copyCost.AsSpan()), inscode * 24);
+            ref float copyCostLastRow = ref Unsafe.Add(ref MemoryMarshal.GetReference(_copyCostLast.AsSpan()), inscode * 24);
             ref byte copyCode = ref MemoryMarshal.GetReference(CopyCodeTable.AsSpan());
-            ref float costCmd = ref MemoryMarshal.GetReference(_costCmd.AsSpan());
             ref Node nodeAtPos = ref Unsafe.Add(ref MemoryMarshal.GetReference(_nodes.AsSpan()), pos);
             int bestLen = minLen - 1;
             int j = 0;
@@ -851,13 +873,13 @@ internal sealed class ZopfliParser
                 if (Unsafe.Add(ref cur, bestLen) != Unsafe.Add(ref bufRef, prevIdx + bestLen)) continue;
                 int len = BinaryTreeHasher.MatchLength(buf, prevIdx, curIdx, maxLen);
                 if (prevPos < 0) len = Math.Min(len, (int)-prevPos);   // prefix-dictionary bytes end at position 0
-                float distCost = baseCost + costDist[j];
-                ref ushort comb = ref Unsafe.Add(ref (j == 0 ? ref combineLast : ref combine), inscode * 24);
+                // The last distance's own symbol cost is in its table; any other short code pays its symbol here.
+                float distCost = j == 0 ? baseCost : baseCost + costDist[j];
+                ref float row = ref (j == 0 ? ref copyCostLastRow : ref copyCostRow);
                 for (int l = bestLen + 1; l <= len; ++l)
                 {
                     int copycode = l < 2118 ? Unsafe.Add(ref copyCode, l) : 23;
-                    int cmdcode = Unsafe.Add(ref comb, copycode);
-                    float cost = (cmdcode < 128 ? baseCost : distCost) + Unsafe.Add(ref copyExtra, copycode) + Unsafe.Add(ref costCmd, cmdcode);
+                    float cost = distCost + Unsafe.Add(ref row, copycode);
                     ref Node target = ref Unsafe.Add(ref nodeAtPos, l);
                     if (cost < target.Cost)
                     {
@@ -884,13 +906,11 @@ internal sealed class ZopfliParser
                     float distCost = baseCost + distNumExtra + _costDist[distSymbol & 0x3FF];
                     int maxMatchLen = match.Length;
                     if (len < maxMatchLen && (isDictionaryMatch || maxMatchLen > _maxZopfliLen)) len = maxMatchLen;
-                    ref ushort comb2 = ref Unsafe.Add(ref combine, inscode * 24);
                     for (; len <= maxMatchLen; ++len)
                     {
                         int lenCode = isDictionaryMatch ? match.Code : len;
                         int copycode = lenCode < 2118 ? Unsafe.Add(ref copyCode, lenCode) : 23;
-                        int cmdcode = Unsafe.Add(ref comb2, copycode);
-                        float cost = distCost + Unsafe.Add(ref copyExtra, copycode) + Unsafe.Add(ref costCmd, cmdcode);
+                        float cost = distCost + Unsafe.Add(ref copyCostRow, copycode);
                         ref Node target = ref Unsafe.Add(ref nodeAtPos, len);
                         if (cost < target.Cost)
                         {
