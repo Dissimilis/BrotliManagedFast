@@ -879,7 +879,8 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         long c;
         int ci;
         // The earliest stream position a copy may start at, and the last distance used (quality 2 probes it).
-        int minIdx = (int)(minCand - bufBase);
+        // Never below the buffer start: a prefix-dictionary distance can outlive the dictionary in the cache.
+        int minIdx = Math.Max((int)(minCand - bufBase), 0);
         int lastDist = _distCache[0];
         // Interior loop. The word of the next probe position is loaded before the candidate is checked, so
         // the table load of the next iteration does not wait on this iteration's compare (reference trawl loop).
