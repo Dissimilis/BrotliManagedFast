@@ -192,12 +192,12 @@ internal sealed class BinaryTreeHasher
     /// Finds all backward matches at <paramref name="cur"/> up to <paramref name="maxLength"/> and stores the
     /// position. Matches come out sorted by strictly increasing length.
     /// </summary>
-    public int FindAllMatches(byte[] data, long bufBase, long cur, int maxLength, long maxBackward, BackwardMatch[] matches, int matchPos)
+    public int FindAllMatches(byte[] data, long bufBase, long cur, int maxLength, long maxBackward, int shortMatchMaxBackward,
+        BackwardMatch[] matches, int matchPos)
     {
         int curIdx = (int)(cur - bufBase);
         int bestLen = 1;
         int count = 0;
-        const int shortMatchMaxBackward = 64;   // quality 11
         long stop = cur - shortMatchMaxBackward;
         long historyStart = cur - maxBackward;
         if (stop < historyStart) stop = historyStart;
@@ -377,12 +377,15 @@ internal sealed class ZopfliParser
     private readonly int _lastPassCandidates;
     /// <summary>Shortest-path passes; the second uses the cost model of the first pass's commands.</summary>
     private readonly int _passes;
+    /// <summary>How far back the direct scan for two- and three-byte matches looks: 64 at quality 11, 16 below (the reference's).</summary>
+    private readonly int _shortMatchMaxBackward;
     private readonly uint[] _dictMatches = new uint[StaticDictionaryMatcher.MaxMatchLength + 1];
     // Bytes before the stream that the decoder can address (prefix dictionary); static words lie beyond window + prefix.
     private int _prefixLength;
     private bool _useDictionary;
 
-    public ZopfliParser(int treeBits, int distanceAlphabetLimit, long maxDistanceLimit, int maxZopfliLen, int maxCandidates, int passes, int lastPassCandidates)
+    public ZopfliParser(int treeBits, int distanceAlphabetLimit, long maxDistanceLimit, int maxZopfliLen, int maxCandidates, int passes, int lastPassCandidates,
+        int shortMatchMaxBackward)
     {
         _hasher = new BinaryTreeHasher(treeBits);
         _distanceAlphabetLimit = distanceAlphabetLimit;
@@ -392,6 +395,7 @@ internal sealed class ZopfliParser
         _candidates = maxCandidates;
         _lastPassCandidates = lastPassCandidates;
         _passes = passes;
+        _shortMatchMaxBackward = shortMatchMaxBackward;
     }
 
     public BinaryTreeHasher Hasher => _hasher;
@@ -1071,7 +1075,7 @@ internal sealed class ZopfliParser
             long maxDistance = Math.Min(pos - historyStart, maxBackwardLimit);
             int maxLength = numBytes - i;
             if (curMatchPos + MaxNumMatches > _matches.Length) Array.Resize(ref _matches, Math.Max(_matches.Length * 2, curMatchPos + MaxNumMatches));
-            int found = _hasher.FindAllMatches(buf, bufBase, pos, maxLength, maxDistance, _matches, curMatchPos);
+            int found = _hasher.FindAllMatches(buf, bufBase, pos, maxLength, maxDistance, _shortMatchMaxBackward, _matches, curMatchPos);
             if (_useDictionary)
             {
                 int bestLen = found > 0 ? _matches[curMatchPos + found - 1].Length : 1;

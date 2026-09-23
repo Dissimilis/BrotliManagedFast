@@ -345,7 +345,10 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                     treeBits = hintBits;
                 }
                 _zopfli = new ZopfliParser(treeBits, Constants.DistanceAlphabetSize(0, 0, _largeWindow ? Constants.LargeMaxDistanceBits : Constants.MaxDistanceBits),
-                    DistanceParams.Create(0, 0, _largeWindow).MaxDistance, _q.ZopfliLen, _q.ZopfliCandidates, _q.ZopfliPasses, _q.ZopfliLastPassCandidates);
+                    DistanceParams.Create(0, 0, _largeWindow).MaxDistance, _q.ZopfliLen, _q.ZopfliCandidates, _q.ZopfliPasses, _q.ZopfliLastPassCandidates,
+                    // The direct scan for short matches looks 64 positions back at quality 11 and 16 below, as the
+                    // reference's does; 64 at quality 10 cost 3 percent and 550 bytes on seven files.
+                    options.Quality >= 11 ? 64 : 16);
                 _mb = new MetaBlockSplit();
             }
             else if (options.Quality >= 7)
