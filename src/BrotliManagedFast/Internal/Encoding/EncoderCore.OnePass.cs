@@ -194,6 +194,119 @@ internal sealed partial class EncoderCore
         return PutCode(ref st, bp, Unsafe.Add(ref cmd, 61), 12, (uint)(insertLen - 2114));
     }
 
+    /// <summary>
+    /// The command code for <paramref name="insertLen"/> (below 6210) with its extra bits, as one bit string of
+    /// <paramref name="nBits"/> bits, at most 27; the same bits <see cref="EmitInsertLen"/> writes.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong InsertLenBits(int insertLen, ref uint cmd, out int nBits)
+    {
+        int code, nExtra;
+        uint extra;
+        if (insertLen < 6)
+        {
+            code = insertLen + 40;
+            nExtra = 0;
+            extra = 0;
+        }
+        else if (insertLen < 130)
+        {
+            int tail = insertLen - 2;
+            nExtra = Log2Floor((uint)tail) - 1;
+            int prefix = tail >> nExtra;
+            code = (nExtra << 1) + prefix + 42;
+            extra = (uint)(tail - (prefix << nExtra));
+        }
+        else if (insertLen < 2114)
+        {
+            int tail = insertLen - 66;
+            nExtra = Log2Floor((uint)tail);
+            code = nExtra + 50;
+            extra = (uint)(tail - (1 << nExtra));
+        }
+        else
+        {
+            code = 61;
+            nExtra = 12;
+            extra = (uint)(insertLen - 2114);
+        }
+        Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
+        uint c = Unsafe.Add(ref cmd, (nuint)(uint)code);
+        int depth = (int)(c >> 16);
+        nBits = depth + nExtra;
+        return ((ulong)extra << depth) | (c & 0xFFFF);
+    }
+
+    /// <summary>The distance code and extra bits <see cref="EmitDistance"/> writes, as one bit string.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong DistanceBits(int distance, ref uint cmd, out int nBits)
+    {
+        int d = distance + 3;
+        int nbits = Log2Floor((uint)d) - 1;
+        int prefix = (d >> nbits) & 1;
+        int offset = (2 + prefix) << nbits;
+        int distcode = 2 * (nbits - 1) + prefix + 80;
+        Unsafe.Add(ref cmd, (nuint)(uint)(128 + distcode))++;
+        uint c = Unsafe.Add(ref cmd, (nuint)(uint)distcode);
+        int depth = (int)(c >> 16);
+        nBits = depth + nbits;
+        return ((ulong)(uint)(d - offset) << depth) | (c & 0xFFFF);
+    }
+
+    /// <summary>The copy-length code and extra bits <see cref="EmitCopyLen"/> writes for lengths below 134, as one bit string.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong ShortCopyLenBits(int copyLen, ref uint cmd, out int nBits)
+    {
+        int code, nExtra;
+        uint extra;
+        if (copyLen < 10)
+        {
+            code = copyLen + 14;
+            nExtra = 0;
+            extra = 0;
+        }
+        else
+        {
+            int tail = copyLen - 6;
+            nExtra = Log2Floor((uint)tail) - 1;
+            int prefix = tail >> nExtra;
+            code = (nExtra << 1) + prefix + 20;
+            extra = (uint)(tail - (prefix << nExtra));
+        }
+        Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
+        uint c = Unsafe.Add(ref cmd, (nuint)(uint)code);
+        int depth = (int)(c >> 16);
+        nBits = depth + nExtra;
+        return ((ulong)extra << depth) | (c & 0xFFFF);
+    }
+
+    /// <summary>The implicit-last-distance copy code and extra bits <see cref="EmitCopyLenLastDistance"/> writes for lengths below 72.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong ShortCopyLenLastDistanceBits(int copyLen, ref uint cmd, out int nBits)
+    {
+        int code, nExtra;
+        uint extra;
+        if (copyLen < 12)
+        {
+            code = copyLen - 4;
+            nExtra = 0;
+            extra = 0;
+        }
+        else
+        {
+            int tail = copyLen - 8;
+            nExtra = Log2Floor((uint)tail) - 1;
+            int prefix = tail >> nExtra;
+            code = (nExtra << 1) + prefix + 4;
+            extra = (uint)(tail - (prefix << nExtra));
+        }
+        Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
+        uint c = Unsafe.Add(ref cmd, (nuint)(uint)code);
+        int depth = (int)(c >> 16);
+        nBits = depth + nExtra;
+        return ((ulong)extra << depth) | (c & 0xFFFF);
+    }
+
     private static long EmitLongInsertLen(int insertLen, ref uint cmd, ref byte st, long bp)
     {
         if (insertLen < 22594)
@@ -647,9 +760,12 @@ internal sealed partial class EncoderCore
                 int distance = matchBase - candidate;
                 int insert = matchBase - nextEmit;
                 ip += matched;
+                // Each part of the command goes out with the next in one write where it fits, so no part waits for
+                // the previous part's store to be read back.
                 if (insert < 6210)
                 {
-                    bp = EmitInsertLen(insert, ref codes, ref st, bp);
+                    ulong ib = InsertLenBits(insert, ref codes, out int inb);
+                    bp = BitWriter.PutLiterals(ref st, bp, ib, inb, ref b, nextEmit, insert, ref Unsafe.Add(ref codes, 256));
                 }
                 else if (ShouldUseUncompressedMode(metablockStart, nextEmit, insert, literalRatio))
                 {
@@ -659,19 +775,40 @@ internal sealed partial class EncoderCore
                 else
                 {
                     bp = EmitLongInsertLen(insert, ref codes, ref st, bp);
+                    bp = BitWriter.PutLiterals(ref st, bp, ref b, nextEmit, insert, ref Unsafe.Add(ref codes, 256));
                 }
-                bp = BitWriter.PutLiterals(ref st, bp, ref b, nextEmit, insert, ref Unsafe.Add(ref codes, 256));
+                ulong dv;
+                int dn;
                 if (distance == lastDistance)
                 {
                     Unsafe.Add(ref codes, 128 + 64)++;
-                    bp = PutCode(ref st, bp, Unsafe.Add(ref codes, 64));
+                    uint lc = Unsafe.Add(ref codes, 64);
+                    dv = lc & 0xFFFF;
+                    dn = (int)(lc >> 16);
                 }
                 else
                 {
-                    bp = EmitDistance(distance, ref codes, ref st, bp);
+                    dv = DistanceBits(distance, ref codes, out dn);
                     lastDistance = distance;
                 }
-                bp = EmitCopyLenLastDistance(matched, ref codes, ref st, bp);
+                if (matched < 72)
+                {
+                    ulong cv = ShortCopyLenLastDistanceBits(matched, ref codes, out int cn);
+                    if (dn + cn <= 56)
+                    {
+                        bp = BitWriter.Put(ref st, bp, dn + cn, dv | (cv << dn));
+                    }
+                    else
+                    {
+                        bp = BitWriter.Put(ref st, bp, dn, dv);
+                        bp = BitWriter.Put(ref st, bp, cn, cv);
+                    }
+                }
+                else
+                {
+                    bp = BitWriter.Put(ref st, bp, dn, dv);
+                    bp = EmitCopyLenLastDistance(matched, ref codes, ref st, bp);
+                }
                 nextEmit = ip;
                 if (ip >= ipLimit) goto Done;
                 // Hash some positions inside the copy before continuing at its end.
@@ -691,8 +828,25 @@ internal sealed partial class EncoderCore
                 if (ip - candidate > maxDistance) break;
                 ip += matched;
                 lastDistance = matchBase - candidate;
-                bp = EmitCopyLen(matched, ref codes, ref st, bp);
-                bp = EmitDistance(lastDistance, ref codes, ref st, bp);
+                if (matched < 134)
+                {
+                    ulong cv = ShortCopyLenBits(matched, ref codes, out int cn);
+                    ulong dv = DistanceBits(lastDistance, ref codes, out int dn);
+                    if (cn + dn <= 56)
+                    {
+                        bp = BitWriter.Put(ref st, bp, cn + dn, cv | (dv << cn));
+                    }
+                    else
+                    {
+                        bp = BitWriter.Put(ref st, bp, cn, cv);
+                        bp = BitWriter.Put(ref st, bp, dn, dv);
+                    }
+                }
+                else
+                {
+                    bp = EmitCopyLen(matched, ref codes, ref st, bp);
+                    bp = EmitDistance(lastDistance, ref codes, ref st, bp);
+                }
                 nextEmit = ip;
                 if (ip >= ipLimit) goto Done;
                 ulong inputBytes = Read64U(ref b, ip - 3);

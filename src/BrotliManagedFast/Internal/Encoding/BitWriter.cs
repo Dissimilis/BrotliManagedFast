@@ -126,11 +126,28 @@ internal sealed class BitWriter : IDisposable
     /// read back the byte the previous store just wrote.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static long PutLiterals(ref byte storage, long bitPos, ref byte input, int start, int count, ref uint codes)
+    public static long PutLiterals(ref byte storage, long bitPos, ref byte input, int start, int count, ref uint codes) =>
+        PutLiterals(ref storage, bitPos, 0, 0, ref input, start, count, ref codes);
+
+    /// <summary>
+    /// As above, after <paramref name="prefixBits"/> (at most 32) bits of <paramref name="prefix"/>, which go into the
+    /// same register, so the literals do not wait on a store of them.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long PutLiterals(ref byte storage, long bitPos, ulong prefix, int prefixBits, ref byte input, int start, int count, ref uint codes)
     {
         int bytePos = (int)(bitPos >> 3);
         int bits = (int)(bitPos & 7);
         ulong acc = Unsafe.Add(ref storage, (nuint)(uint)bytePos);   // the partial byte; zero above the position by invariant
+        acc |= prefix << bits;
+        bits += prefixBits;
+        if (bits >= 32)
+        {
+            Store64(ref Unsafe.Add(ref storage, (nuint)(uint)bytePos), acc);
+            bytePos += 4;
+            acc >>= 32;
+            bits -= 32;
+        }
         for (int j = 0; j < count; j++)
         {
             uint c = Unsafe.Add(ref codes, Unsafe.Add(ref input, (nuint)(uint)(start + j)));
