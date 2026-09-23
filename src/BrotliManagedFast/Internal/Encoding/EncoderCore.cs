@@ -41,7 +41,8 @@ internal readonly struct QualityParams
     /// <summary>Direct-mapped multi-probe table (the reference's H4), used at quality 4.</summary>
     public bool Quick => Sweep != 0;
 
-    // Qualities 0-2: single-probe greedy parser (6-byte hash). 3 and 4: H3/H4-style direct-mapped table probed at
+    // Quality 0: one-pass emission (EncoderCore.OnePass.cs); with a prefix dictionary or a large window it falls
+    // back to the greedy parser. Qualities 0-2: single-probe greedy parser (6-byte hash). 3 and 4: H3/H4-style direct-mapped table probed at
     // two or four neighbouring keys (6-byte hash, 17 or 18 bits) with lazy matching. 5-9: bucket hasher with
     // 2^SlotBits recent positions per bucket (4-byte hash) and lazy matching. Bucket memory is
     // 4 << (BucketBits + SlotBits) bytes.
@@ -113,7 +114,7 @@ internal struct Command
 /// Streaming RFC 7932 encoder: accumulates input in a sliding buffer, finds matches with hash chains,
 /// and emits one metablock per block (or per flush) with one prefix code per alphabet.
 /// </summary>
-internal sealed class EncoderCore : IDisposable, IZopfliSink
+internal sealed partial class EncoderCore : IDisposable, IZopfliSink
 {
 
     private const int MinMatch = 4;
@@ -246,7 +247,12 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
                 wbits = needed;
             }
             _windowBits = wbits;
-            int blockBits = Math.Min(_q.BlockBits, Math.Max(Constants.MinWindowBits, _windowBits));
+            _dictLength = options.Dictionary?.Length ?? 0;
+            // Quality 0 compresses in one pass, emitting while it parses. A prefix dictionary or a large window
+            // falls back to the two-pass greedy parser, which handles both.
+            if (options.Quality == 0 && _dictLength == 0 && !_largeWindow) _onePass = new OnePassState();
+            // One pass needs no command buffer, so its blocks are as large as its longest metablock.
+            int blockBits = Math.Min(_onePass != null ? 20 : _q.BlockBits, Math.Max(Constants.MinWindowBits, _windowBits));
             _blockSize = 1 << blockBits;
             _maxBackward = (int)Math.Min((1L << _windowBits) - Constants.WindowGap, int.MaxValue / 2);
             // Largest distance the distance alphabet can express with these parameters. Ordinary matches are
@@ -259,7 +265,6 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
             // writer tolerates (every store zeroes the bytes ahead of the write position).
             _writer = new BitWriter(_pool, _blockSize + (_blockSize >> 2) + 1024);
 
-            _dictLength = options.Dictionary?.Length ?? 0;
             long windowBytes = Math.Min(1L << _windowBits, 1L << 24);
             long cap = _dictLength + windowBytes + _blockSize * 2L + 64;
             _buf = _pool.Rent((int)Math.Min(cap, int.MaxValue - 64));
@@ -301,11 +306,13 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
                 _hashShift = 32 - _hashBits;
                 // Rented (not zeroed) and filled once; a fresh array would be zeroed and then filled.
                 _head = ArrayPool<int>.Shared.Rent(1 << _hashBits);
-                _head.AsSpan(0, 1 << _hashBits).Fill(int.MinValue);
+                // The one-pass parser reads candidates without a validity test, so its table starts at position
+                // zero, a readable byte, as the reference's does; the other parsers test for int.MinValue.
+                _head.AsSpan(0, 1 << _hashBits).Fill(_onePass != null ? 0 : int.MinValue);
                 _buckets = Array.Empty<int>();
                 _bucketNum = Array.Empty<ushort>();
             }
-            _commands = ArrayPool<Command>.Shared.Rent((_blockSize >> 2) + 16);
+            _commands = _onePass != null ? Array.Empty<Command>() : ArrayPool<Command>.Shared.Rent((_blockSize >> 2) + 16);
             if (_q.Zopfli)
             {
                 // The match tree covers the window, or the announced input when that is smaller (a concatenable
@@ -383,6 +390,7 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
         // This also runs from the constructor when an allocation fails part way, so every field here has to be
         // treated as possibly unset.
         _zopfli?.ReleaseBuffers();
+        _onePass?.Dispose();
         if (_buf is { Length: not 0 })
         {
             (_pool ?? ArrayPool<byte>.Shared).Return(_buf);
@@ -553,7 +561,16 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
             for (int i = 0; i < n; i++)
             {
                 long e = _head[i];
-                _head[i] = e == int.MinValue || e < _bufBase ? int.MinValue : (int)(e - shift);
+                if (_onePass != null)
+                {
+                    // Buffer indexes: move with the buffer, and clamp rather than clear so every entry stays a
+                    // readable position.
+                    _head[i] = (int)Math.Max(e - drop, 0);
+                }
+                else
+                {
+                    _head[i] = e == int.MinValue || e < _bufBase ? int.MinValue : (int)(e - shift);
+                }
             }
         }
         if (shift != 0)
@@ -1558,6 +1575,11 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
         if (_q.Zopfli)
         {
             EmitZopfliMetablock(length, isLast);
+            return;
+        }
+        if (_onePass != null)
+        {
+            EmitOnePass(length, isLast);
             return;
         }
         long start = _streamPos;
