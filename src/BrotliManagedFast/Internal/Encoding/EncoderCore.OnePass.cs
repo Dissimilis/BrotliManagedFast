@@ -599,10 +599,14 @@ internal sealed partial class EncoderCore
             // Literals carried over from a merged chunk are written here too; a code is at most 15 bits and a
             // five-byte match at most about 70 bits, so three bytes per input byte is a safe bound.
             _writer.Reserve(3 * (ipEnd - nextEmit) + 1024);
-            long bp = shift == 64 - 15
-                ? OnePassCommands<TableBits15>(ref MemoryMarshal.GetReference(_buf.AsSpan()), ref MemoryMarshal.GetReference(_head.AsSpan()),
+            long bp = shift == 64 - 16
+                ? OnePassCommands<TableBits16>(ref MemoryMarshal.GetReference(_buf.AsSpan()), ref MemoryMarshal.GetReference(_head.AsSpan()),
                     ref MemoryMarshal.GetReference(codes.AsSpan()), ref MemoryMarshal.GetReference(_writer.Storage.AsSpan()), _writer.BitPosition,
                     inputIdx, blockSize, inputSize, nextEmit, shift, _maxBackward, metablockStart, literalRatio, out nextEmit, out int switchBase)
+                : shift == 64 - 15
+                ? OnePassCommands<TableBits15>(ref MemoryMarshal.GetReference(_buf.AsSpan()), ref MemoryMarshal.GetReference(_head.AsSpan()),
+                    ref MemoryMarshal.GetReference(codes.AsSpan()), ref MemoryMarshal.GetReference(_writer.Storage.AsSpan()), _writer.BitPosition,
+                    inputIdx, blockSize, inputSize, nextEmit, shift, _maxBackward, metablockStart, literalRatio, out nextEmit, out switchBase)
                 : OnePassCommands<TableBitsAny>(ref MemoryMarshal.GetReference(_buf.AsSpan()), ref MemoryMarshal.GetReference(_head.AsSpan()),
                     ref MemoryMarshal.GetReference(codes.AsSpan()), ref MemoryMarshal.GetReference(_writer.Storage.AsSpan()), _writer.BitPosition,
                     inputIdx, blockSize, inputSize, nextEmit, shift, _maxBackward, metablockStart, literalRatio, out nextEmit, out switchBase);
@@ -873,6 +877,11 @@ internal sealed partial class EncoderCore
     private struct TableBits15 : ITableBits
     {
         public int Shift(int shift) => 64 - 15;
+    }
+
+    private struct TableBits16 : ITableBits
+    {
+        public int Shift(int shift) => 64 - 16;
     }
 
     private struct TableBitsAny : ITableBits

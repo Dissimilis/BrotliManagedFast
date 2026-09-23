@@ -55,7 +55,7 @@ internal readonly struct QualityParams
     // measured smaller and no slower.
     public static QualityParams For(int quality) => quality switch
     {
-        0 => new QualityParams(15, 1, false, 16, 16, 2),
+        0 => new QualityParams(16, 1, false, 16, 16, 2),
         1 => new QualityParams(16, 2, false, 24, 17, 1),
         2 => new QualityParams(18, 4, false, 32, 16, 1),
         3 => new QualityParams(17, 8, false, 48, 16, 1, sweep: 2),
@@ -511,8 +511,8 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     }
 
     /// <summary>
-    /// Halves the hash table of qualities 1, 3 and 4 for binary data, decided on the first metablock. Text keeps the
-    /// whole table: its matches reach far back and a smaller one cost it 0.6 to 1.7 percent. Binary data loses a
+    /// Halves the hash table of qualities 0, 1, 3 and 4 for binary data, decided on the first metablock. Text keeps
+    /// the whole table: its matches reach far back and a smaller one cost it 0.6 to 1.7 percent. Binary data loses a
     /// tenth of that and runs from a table half the size, which made a 1 MB DLL a fifth faster at quality 4 and a map
     /// tile a tenth faster at quality 1. A table already sized down to a small input, or holding a prefix
     /// dictionary's positions, stays as it is.
@@ -2000,6 +2000,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         }
         if (_onePass != null)
         {
+            if (!_tableWidthChosen) ChooseTableWidth(_streamPos, length);
             EmitOnePass(length, isLast);
             return;
         }
