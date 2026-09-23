@@ -793,7 +793,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint Read32(byte[] b, int i)
     {
-        uint v = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref MemoryMarshal.GetReference(b.AsSpan()), i));
+        uint v = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref MemoryMarshal.GetReference(b.AsSpan()), (nuint)(uint)i));
         return BitConverter.IsLittleEndian ? v : BinaryPrimitives.ReverseEndianness(v);
     }
 
@@ -826,7 +826,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static ulong Read64(ref byte bufRef, int i)
     {
-        ulong w = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bufRef, i));
+        ulong w = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bufRef, (nuint)(uint)i));
         return BitConverter.IsLittleEndian ? w : BinaryPrimitives.ReverseEndianness(w);
     }
 
@@ -836,10 +836,10 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     {
         if (i + 8 <= limit)
         {
-            ulong w = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bufRef, i));
+            ulong w = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref bufRef, (nuint)(uint)i));
             return BitConverter.IsLittleEndian ? w : BinaryPrimitives.ReverseEndianness(w);
         }
-        uint v = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, i));
+        uint v = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, (nuint)(uint)i));
         return BitConverter.IsLittleEndian ? v : BinaryPrimitives.ReverseEndianness(v);
     }
 
@@ -891,7 +891,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             for (;;)
             {
                 uint cur = (uint)w;
-                ref int slot = ref Unsafe.Add(ref head, h);
+                ref int slot = ref Unsafe.Add(ref head, (nuint)(uint)h);
                 int cand = slot;
                 slot = idx;
                 int nextIdx = idx + (skip++ >> 5);
@@ -906,7 +906,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
 #if NET7_0_OR_GREATER
                     if (System.Runtime.Intrinsics.X86.Sse.IsSupported)
                     {
-                        unsafe { System.Runtime.Intrinsics.X86.Sse.Prefetch0(Unsafe.AsPointer(ref Unsafe.Add(ref head, hNext))); }
+                        unsafe { System.Runtime.Intrinsics.X86.Sse.Prefetch0(Unsafe.AsPointer(ref Unsafe.Add(ref head, (nuint)(uint)hNext))); }
                     }
 #endif
                 }
@@ -914,7 +914,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 if (default(TMode).ProbeLast && idx - lastDist >= minIdx)
                 {
                     int li = idx - lastDist;
-                    uint ltag = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, li));
+                    uint ltag = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, (nuint)(uint)li));
                     if (!BitConverter.IsLittleEndian) ltag = BinaryPrimitives.ReverseEndianness(ltag);
                     if (ltag == cur)
                     {
@@ -930,7 +930,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 if (cand != int.MinValue)
                 {
                     ci = cand;
-                    uint tag = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, ci));
+                    uint tag = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, (nuint)(uint)ci));
                     if (!BitConverter.IsLittleEndian) tag = BinaryPrimitives.ReverseEndianness(tag);
                     if (tag == cur && idx - ci <= maxBackward)
                     {
@@ -974,11 +974,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                     int fastLimit = Math.Min(limit, interiorEnd - idx + 1);   // idx + k <= interiorEnd
                     for (; k < fastLimit; k++)
                     {
-                        Unsafe.Add(ref head, HashGreedy(Read64(ref bufRef, idx + k), shift64)) = idx + k;
+                        Unsafe.Add(ref head, (nuint)(uint)HashGreedy(Read64(ref bufRef, idx + k), shift64)) = idx + k;
                     }
                     for (; k < limit; k++)
                     {
-                        if (idx + k + MinMatch <= endIdx) Unsafe.Add(ref head, HashGreedy(WordAt(ref bufRef, idx + k, endIdx), shift64)) = idx + k;
+                        if (idx + k + MinMatch <= endIdx) Unsafe.Add(ref head, (nuint)(uint)HashGreedy(WordAt(ref bufRef, idx + k, endIdx), shift64)) = idx + k;
                     }
                     pos += len;
                     idx += len;
@@ -996,14 +996,14 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             ulong w = WordAt(ref bufRef, idx, endIdx);
             uint cur = (uint)w;
             int h = HashGreedy(w, shift64);
-            ref int slot = ref Unsafe.Add(ref head, h);
+            ref int slot = ref Unsafe.Add(ref head, (nuint)(uint)h);
             int cand = slot;
             slot = idx;
             if (cand != int.MinValue)
             {
                 ci = cand;
                 c = ci + bufBase;
-                uint tag = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, ci));
+                uint tag = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, (nuint)(uint)ci));
                 if (!BitConverter.IsLittleEndian) tag = BinaryPrimitives.ReverseEndianness(tag);
                 if (tag == cur && pos - c <= maxBackward) goto TailMatch;
             }
@@ -1029,7 +1029,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 int limit = Math.Min(len, InsertLimit);
                 for (int k = 1; k < limit; k++)
                 {
-                    if (idx + k + MinMatch <= endIdx) Unsafe.Add(ref head, HashGreedy(WordAt(ref bufRef, idx + k, endIdx), shift64)) = idx + k;
+                    if (idx + k + MinMatch <= endIdx) Unsafe.Add(ref head, (nuint)(uint)HashGreedy(WordAt(ref bufRef, idx + k, endIdx), shift64)) = idx + k;
                 }
                 pos += len;
                 insertStart = pos;
@@ -1045,8 +1045,8 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int CommonLength(int a, int b, int max)
     {
-        ref byte x = ref Unsafe.Add(ref MemoryMarshal.GetReference(_buf.AsSpan()), a);
-        ref byte y = ref Unsafe.Add(ref MemoryMarshal.GetReference(_buf.AsSpan()), b);
+        ref byte x = ref Unsafe.Add(ref MemoryMarshal.GetReference(_buf.AsSpan()), (nuint)(uint)a);
+        ref byte y = ref Unsafe.Add(ref MemoryMarshal.GetReference(_buf.AsSpan()), (nuint)(uint)b);
         int i = 0;
         int limit8 = max - 8;
 #if NET7_0_OR_GREATER
@@ -1058,8 +1058,8 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             i = 8;
             while (i + 32 <= max)
             {
-                Vector256<byte> vx = Unsafe.ReadUnaligned<Vector256<byte>>(ref Unsafe.Add(ref x, i));
-                Vector256<byte> vy = Unsafe.ReadUnaligned<Vector256<byte>>(ref Unsafe.Add(ref y, i));
+                Vector256<byte> vx = Unsafe.ReadUnaligned<Vector256<byte>>(ref Unsafe.Add(ref x, (nuint)(uint)i));
+                Vector256<byte> vy = Unsafe.ReadUnaligned<Vector256<byte>>(ref Unsafe.Add(ref y, (nuint)(uint)i));
                 uint eq = Vector256.Equals(vx, vy).ExtractMostSignificantBits();
                 if (eq != uint.MaxValue) return i + BitOperations.TrailingZeroCount(~eq);
                 i += 32;
@@ -1074,7 +1074,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             i = 8;
             while (i + 16 <= max)
             {
-                Vector128<byte> d = Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref x, i)) ^ Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref y, i));
+                Vector128<byte> d = Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref x, (nuint)(uint)i)) ^ Unsafe.ReadUnaligned<Vector128<byte>>(ref Unsafe.Add(ref y, (nuint)(uint)i));
                 if (d != Vector128<byte>.Zero)
                 {
                     ulong lo = d.AsUInt64().GetElement(0);
@@ -1088,7 +1088,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
 #endif
         while (i <= limit8)
         {
-            ulong diff = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref x, i)) ^ Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref y, i));
+            ulong diff = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref x, (nuint)(uint)i)) ^ Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref y, (nuint)(uint)i));
             if (diff != 0)
             {
                 int matched = BitConverter.IsLittleEndian ? TrailingZeroCount(diff) >> 3 : LeadingZeroCount(diff) >> 3;
@@ -1096,7 +1096,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             }
             i += 8;
         }
-        while (i < max && Unsafe.Add(ref x, i) == Unsafe.Add(ref y, i)) i++;
+        while (i < max && Unsafe.Add(ref x, (nuint)(uint)i) == Unsafe.Add(ref y, (nuint)(uint)i)) i++;
         return i;
     }
 
