@@ -2035,9 +2035,16 @@ internal sealed class DecoderCore
     /// when it cannot continue; the checked loop then resumes from <see cref="_state"/>.
     /// Entered only in <see cref="State.CommandBegin"/>.
     /// </summary>
-    private DecodeResult ProcessCommandsFast<TLit, TCmd>(ref BitReader br)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private DecodeResult FastLoop<TLit, TCmd>(ref BitReader br)
         where TLit : struct, IRootWidth
         where TCmd : struct, IRootWidth
+        => _trivialLiteralContext ? ProcessCommandsFast<TLit, TCmd, TrivialLiterals>(ref br) : ProcessCommandsFast<TLit, TCmd, ContextLiterals>(ref br);
+
+    private DecodeResult ProcessCommandsFast<TLit, TCmd, TMode>(ref BitReader br)
+        where TLit : struct, IRootWidth
+        where TCmd : struct, IRootWidth
+        where TMode : struct, ILiteralMode
     {
         int litRootBits = default(TLit).Bits;
         uint litRootMask = (1u << litRootBits) - 1;
@@ -2072,7 +2079,9 @@ internal sealed class DecoderCore
         ref int distOffset = ref ArrayRef(_distOffset);
         ref CommandLut.Entry cmdLut = ref ArrayRef(CommandLut.Table);
         int postfixBits = _distancePostfixBits;
-        bool trivial = _trivialLiteralContext;
+        // A type argument rather than the field: each literal mode gets its own compiled loop, so dynamic PGO
+        // cannot lay out the context-modelled path as cold because the first streams it saw had one context.
+        bool trivial = default(TMode).Trivial;
         ref uint literalRoot = ref Unsafe.Add(ref literalCodes, _literalHtreeOffset);
         ref byte lut1 = ref Unsafe.Add(ref MemoryMarshal.GetReference(ContextLookup.Table), _contextLookupOffset);
         ref byte lut2 = ref Unsafe.Add(ref lut1, 256);
@@ -2372,8 +2381,8 @@ internal sealed class DecoderCore
         {
             _pos = pos;
             DecodeResult fr = _literalGroup.RootBits == Constants.HuffmanTableMaxBits
-                ? (_insertCopyGroup.RootBits == Constants.HuffmanTableMaxBits ? ProcessCommandsFast<Root10, Root10>(ref br) : ProcessCommandsFast<Root10, Root8>(ref br))
-                : (_insertCopyGroup.RootBits == Constants.HuffmanTableMaxBits ? ProcessCommandsFast<Root8, Root10>(ref br) : ProcessCommandsFast<Root8, Root8>(ref br));
+                ? (_insertCopyGroup.RootBits == Constants.HuffmanTableMaxBits ? FastLoop<Root10, Root10>(ref br) : FastLoop<Root10, Root8>(ref br))
+                : (_insertCopyGroup.RootBits == Constants.HuffmanTableMaxBits ? FastLoop<Root8, Root10>(ref br) : FastLoop<Root8, Root8>(ref br));
             if (fr != DecodeResult.Success) return fr;
             pos = _pos;
             i = _loopCounter;

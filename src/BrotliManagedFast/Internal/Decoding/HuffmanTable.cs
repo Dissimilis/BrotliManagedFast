@@ -298,3 +298,19 @@ internal struct Root10 : IRootWidth
 {
     public int Bits => 10;
 }
+
+/// <summary>Whether the literal loop reads one tree (trivial context) or picks one per context, as a type argument.</summary>
+internal interface ILiteralMode
+{
+    bool Trivial { get; }
+}
+
+internal struct TrivialLiterals : ILiteralMode
+{
+    public bool Trivial => true;
+}
+
+internal struct ContextLiterals : ILiteralMode
+{
+    public bool Trivial => false;
+}
