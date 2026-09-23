@@ -1258,18 +1258,19 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 continue;
             }
             InsertBucket(h, pos);
-            if (lazy && len < 16 && pos + 1 < end)
+            // The reference's lazy matching: up to four literals in a row while the next byte's match scores clearly
+            // better, at any length (a length gate here cost 0.3 percent of output).
+            for (int delayed = 0; lazy && delayed < 4 && pos + 1 + MinMatch <= end; delayed++)
             {
                 int maxLen2 = (int)Math.Min(end - pos - 1, MaxCopyLength);
-                if (FindMatch(pos + 1, maxLen2, out int len2, out int dist2, out int score2, out int h2, out int lenCode2) && score2 >= score + 175)
-                {
-                    // Emit the current byte as a literal and take the better match at pos + 1.
-                    InsertBucket(h2, pos + 1);
-                    pos++;
-                    len = len2;
-                    dist = dist2;
-                    lenCode = lenCode2;
-                }
+                if (!FindMatch(pos + 1, maxLen2, out int len2, out int dist2, out int score2, out int h2, out int lenCode2) || score2 < score + 175) break;
+                // Emit the current byte as a literal and take the better match at pos + 1.
+                InsertBucket(h2, pos + 1);
+                pos++;
+                len = len2;
+                dist = dist2;
+                score = score2;
+                lenCode = lenCode2;
             }
             applyRandom = pos + 2 * len + spree;
             AddCommand(Index(insertStart), (int)(pos - insertStart), len, dist, lenCode);
