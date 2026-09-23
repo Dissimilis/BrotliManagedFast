@@ -45,7 +45,7 @@ internal readonly struct QualityParams
 
     // Quality 0: one-pass emission (EncoderCore.OnePass.cs); with a prefix dictionary or a large window it falls
     // back to the greedy parser. Qualities 0-2: single-probe greedy parser (6-byte hash). 3 and 4: H3/H4-style direct-mapped table probed at
-    // two or four neighbouring keys (6-byte hash, 17 or 18 bits) with lazy matching. 5-9: bucket hasher with
+    // two or four neighbouring keys (6-byte hash, 17 or 18 bits), lazy matching at 4. 5-9: bucket hasher with
     // 2^SlotBits recent positions per bucket (4-byte hash), the reference's lazy matching, cached-distance matches
     // from two bytes and the static dictionary. Bucket memory is 4 << (BucketBits + SlotBits) bytes. Depths are
     // the reference's (16 to 256 positions); 5 and 6 keep more buckets than its 16384 (65536 and 32768), which
@@ -55,7 +55,7 @@ internal readonly struct QualityParams
         0 => new QualityParams(15, 1, false, 16, 16, 2),
         1 => new QualityParams(16, 2, false, 24, 18, 1),
         2 => new QualityParams(18, 4, false, 32, 16, 1),
-        3 => new QualityParams(17, 8, true, 48, 16, 1, sweep: 2),
+        3 => new QualityParams(17, 8, false, 48, 16, 1, sweep: 2),
         4 => new QualityParams(18, 16, true, 64, 16, 1, sweep: 4),
         5 => new QualityParams(17, 32, true, 96, 16, 1, 16, 4),
         6 => new QualityParams(18, 48, true, 128, 16, 1, 15, 5),
@@ -1379,13 +1379,16 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         int lastDist = _distCache[0];
         long applyRandom = pos + 64;      // reference LiteralSpreeLengthForSparseSearch for quality < 9
         int wiggle = (default(TSweep).Count - 1) << 3;
+        // Quality 3 takes the first match: with two-byte last-distance copies, lazy matching bought it 1.5 percent
+        // of size for 15 percent of time, which took it past native's.
+        int maxDelayed = _q.Lazy ? 4 : 0;
         while (pos + MinMatch <= end)
         {
             int maxLen = (int)(end - pos);   // blocks are far below MaxCopyLength
             QuickSearch<TSweep>(ref bufRef, ref head, mask, shift64, minCand, maxBackward, bufBase, haveDict, lastDist, pos, maxLen, 0, endIdx, out int len, out int dist, out int score);
             if (score > MinScore)
             {
-                for (int delayed = 0; delayed < 4 && pos + 1 + MinMatch <= end; delayed++)
+                for (int delayed = 0; delayed < maxDelayed && pos + 1 + MinMatch <= end; delayed++)
                 {
                     int maxLen2 = maxLen - 1;
                     QuickSearch<TSweep>(ref bufRef, ref head, mask, shift64, minCand, maxBackward, bufBase, haveDict, lastDist, pos + 1, maxLen2, Math.Min(len - 1, maxLen2), endIdx, out int len2, out int dist2, out int score2);
