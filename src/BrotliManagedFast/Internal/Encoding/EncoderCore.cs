@@ -57,7 +57,7 @@ internal readonly struct QualityParams
         4 => new QualityParams(18, 16, true, 64, 16, 1, sweep: 4),
         5 => new QualityParams(17, 32, true, 96, 16, 1, 16, 4),
         6 => new QualityParams(18, 48, true, 128, 16, 1, 15, 5),
-        7 => new QualityParams(18, 64, true, 192, 16, 1, 15, 6),
+        7 => new QualityParams(18, 64, true, 192, 18, 1, 15, 6),
         8 => new QualityParams(18, 128, true, 256, 17, 1, 15, 7),
         9 => new QualityParams(18, 256, true, 512, 18, 1, 15, 8),
         // Qualities 10 and 11 run the shortest-path parser over a binary-tree hasher and split the metablock
@@ -344,12 +344,12 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                     DistanceParams.Create(0, 0, _largeWindow).MaxDistance, _q.ZopfliLen, _q.ZopfliCandidates, _q.ZopfliPasses);
                 _mb = new MetaBlockSplit();
             }
-            else if (options.Quality >= 8)
+            else if (options.Quality >= 7)
             {
                 // One-pass block splitting, at the dense end of the fast tier only. It buys 0.2 to 1.6 percent at
                 // every quality but costs 13 to 87 percent of the encode time, which is worth paying only where
-                // there is time to spare: qualities 8 and 9 run at a fifth to a half of the native encoder's time,
-                // while quality 4, the default, is already at parity with it and ahead of it on ratio.
+                // there is time to spare: from quality 7 the deeper buckets leave room for it, while quality 4,
+                // the default, is at parity with native's time and ahead of it on ratio.
                 _greedyMb = new MetaBlockSplit();
             }
             // Make the prefix dictionary findable: the most recent dictionary position per hash.
