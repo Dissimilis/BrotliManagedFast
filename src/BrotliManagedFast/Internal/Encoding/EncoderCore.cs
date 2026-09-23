@@ -44,8 +44,10 @@ internal readonly struct QualityParams
     // Quality 0: one-pass emission (EncoderCore.OnePass.cs); with a prefix dictionary or a large window it falls
     // back to the greedy parser. Qualities 0-2: single-probe greedy parser (6-byte hash). 3 and 4: H3/H4-style direct-mapped table probed at
     // two or four neighbouring keys (6-byte hash, 17 or 18 bits) with lazy matching. 5-9: bucket hasher with
-    // 2^SlotBits recent positions per bucket (4-byte hash) and lazy matching. Bucket memory is
-    // 4 << (BucketBits + SlotBits) bytes.
+    // 2^SlotBits recent positions per bucket (4-byte hash), the reference's lazy matching, cached-distance matches
+    // from two bytes and the static dictionary. Bucket memory is 4 << (BucketBits + SlotBits) bytes. Depths are
+    // the reference's (16 to 256 positions); 5 and 6 keep more buckets than its 16384 (65536 and 32768), which
+    // measured smaller and no slower.
     public static QualityParams For(int quality) => quality switch
     {
         0 => new QualityParams(15, 1, false, 16, 16, 2),
@@ -53,10 +55,10 @@ internal readonly struct QualityParams
         2 => new QualityParams(17, 4, false, 32, 16, 1),
         3 => new QualityParams(17, 8, true, 48, 16, 1, sweep: 2),
         4 => new QualityParams(18, 16, true, 64, 16, 1, sweep: 4),
-        5 => new QualityParams(17, 32, true, 96, 16, 1, 16, 3),
-        6 => new QualityParams(18, 48, true, 128, 16, 1, 17, 3),
-        7 => new QualityParams(18, 64, true, 192, 16, 1, 17, 4),
-        8 => new QualityParams(18, 128, true, 256, 17, 1, 17, 5),
+        5 => new QualityParams(17, 32, true, 96, 16, 1, 16, 4),
+        6 => new QualityParams(18, 48, true, 128, 16, 1, 15, 5),
+        7 => new QualityParams(18, 64, true, 192, 16, 1, 15, 6),
+        8 => new QualityParams(18, 128, true, 256, 17, 1, 15, 7),
         9 => new QualityParams(18, 256, true, 512, 18, 1, 15, 8),
         // Qualities 10 and 11 run the shortest-path parser over a binary-tree hasher and split the metablock
         // into blocks with per-context histograms; 10 expands one command start per position and takes the
