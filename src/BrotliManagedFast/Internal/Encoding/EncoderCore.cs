@@ -1185,7 +1185,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             // A match that already reaches the end of the buffer cannot be beaten, and the byte-at-bestLen
             // test below would read one past the last valid byte.
             if (bestLen >= maxLen) break;
-            if (Unsafe.Add(ref bufRef0, pi + bestLen) != Unsafe.Add(ref bufRef0, idx + bestLen)) continue;
+            if (Unsafe.Add(ref bufRef0, (nuint)(uint)(pi + bestLen)) != Unsafe.Add(ref bufRef0, (nuint)(uint)(idx + bestLen))) continue;
             // Three bytes at any cached distance and two at the first two, as the reference takes them: they code in
             // a few bits, and on this corpus they are worth 2 to 3 percent at every bucket quality.
             int clen = CommonLength(pi, idx, maxLen);
@@ -1212,13 +1212,13 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         // Newest-first: the byte-at-bestLen filter below relies on the nearest equal-length candidate coming first.
         for (int k = 1; k <= slots; k++)
         {
-            long c = Unsafe.Add(ref bucket, (n - k) & _slotMask);
+            long c = Unsafe.Add(ref bucket, (nuint)(uint)((n - k) & _slotMask));
             if (c >= vpos) continue;
             if (c < minCand && c >= 0) break;          // entries only get older from here
             int ci = Index(c);
             if (ci < 0) break;
             if (bestLen >= maxLen) break;
-            if (Unsafe.Add(ref bufRef, ci + bestLen) != Unsafe.Add(ref bufRef, idx + bestLen)) continue;
+            if (Unsafe.Add(ref bufRef, (nuint)(uint)(ci + bestLen)) != Unsafe.Add(ref bufRef, (nuint)(uint)(idx + bestLen))) continue;
             if (Read32(buf, ci) != cur) continue;
             int len = MinMatch + CommonLength(ci + MinMatch, idx + MinMatch, maxLen - MinMatch);
             int distance = DistanceFor(vpos, c);
@@ -1504,7 +1504,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         if (_numCommands == _commands.Length) Array.Resize(ref _commands, _commands.Length * 2);
         if (insertLength != 0)
         {
-            ref byte lit = ref Unsafe.Add(ref MemoryMarshal.GetReference(_buf.AsSpan()), literalIdx);
+            ref byte lit = ref Unsafe.Add(ref MemoryMarshal.GetReference(_buf.AsSpan()), (nuint)(uint)literalIdx);
             ref uint h0 = ref MemoryMarshal.GetReference(_litHisto4.AsSpan());
             ref uint h1 = ref Unsafe.Add(ref h0, 256);
             ref uint h2 = ref Unsafe.Add(ref h0, 512);
@@ -1512,12 +1512,12 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             int j = 0;
             for (; j + 4 <= insertLength; j += 4)
             {
-                Unsafe.Add(ref h0, Unsafe.Add(ref lit, j))++;
-                Unsafe.Add(ref h1, Unsafe.Add(ref lit, j + 1))++;
-                Unsafe.Add(ref h2, Unsafe.Add(ref lit, j + 2))++;
-                Unsafe.Add(ref h3, Unsafe.Add(ref lit, j + 3))++;
+                Unsafe.Add(ref h0, Unsafe.Add(ref lit, (nuint)(uint)j))++;
+                Unsafe.Add(ref h1, Unsafe.Add(ref lit, (nuint)(uint)(j + 1)))++;
+                Unsafe.Add(ref h2, Unsafe.Add(ref lit, (nuint)(uint)(j + 2)))++;
+                Unsafe.Add(ref h3, Unsafe.Add(ref lit, (nuint)(uint)(j + 3)))++;
             }
-            for (; j < insertLength; j++) Unsafe.Add(ref h0, Unsafe.Add(ref lit, j))++;
+            for (; j < insertLength; j++) Unsafe.Add(ref h0, Unsafe.Add(ref lit, (nuint)(uint)j))++;
         }
         int code;
         if (copyLength == 0)
@@ -1682,7 +1682,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 for (long q = rangeStart; q < rangeEnd; q++)
                 {
                     int key = HashQuick(WordAt(ref bufRef, (int)(q - bufBase), endIdx), shift64);
-                    Unsafe.Add(ref head, (key + ((int)q & wiggle)) & mask) = (int)q;
+                    Unsafe.Add(ref head, (nuint)(uint)((key + ((int)q & wiggle)) & mask)) = (int)q;
                 }
                 pos += len;
                 insertStart = pos;
@@ -1699,7 +1699,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                     for (; pos < jump; pos += step)
                     {
                         int key = HashQuick(WordAt(ref bufRef, (int)(pos - bufBase), endIdx), shift64);
-                        Unsafe.Add(ref head, (key + ((int)pos & wiggle)) & mask) = (int)pos;
+                        Unsafe.Add(ref head, (nuint)(uint)((key + ((int)pos & wiggle)) & mask)) = (int)pos;
                     }
                 }
             }
@@ -1727,11 +1727,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         int storeSlot = (key + ((int)vpos & ((default(TSweep).Count - 1) << 3))) & mask;
         if (bestLenIn >= maxLen)
         {
-            Unsafe.Add(ref head, storeSlot) = (int)vpos;
+            Unsafe.Add(ref head, (nuint)(uint)storeSlot) = (int)vpos;
             return;
         }
         int bestLen = bestLenIn;
-        byte cmp = Unsafe.Add(ref bufRef, idx + bestLen);
+        byte cmp = Unsafe.Add(ref bufRef, (nuint)(uint)(idx + bestLen));
         int bestScore = MinScore;
         // 1. The last distance (short distance code, hot source). From two bytes, as the reference takes them from
         //    quality 5: a copy at the last distance codes in a few bits. On a system DLL this is 5 percent.
@@ -1739,7 +1739,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         if (c >= minCand && lastDist <= maxBackward)
         {
             int ci = (int)(c - bufBase);
-            if (Unsafe.Add(ref bufRef, ci + bestLen) == cmp)
+            if (Unsafe.Add(ref bufRef, (nuint)(uint)(ci + bestLen)) == cmp)
             {
                 int len = CommonLength(ci, idx, maxLen);
                 if (len >= 2)
@@ -1752,7 +1752,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                         outDist = lastDist;
                         outScore = score;
                         bestLen = len;
-                        if (len < maxLen) cmp = Unsafe.Add(ref bufRef, idx + len);
+                        if (len < maxLen) cmp = Unsafe.Add(ref bufRef, (nuint)(uint)(idx + len));
                     }
                 }
             }
@@ -1760,11 +1760,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         // 2. The neighbouring keys (four at quality 4, two at quality 3).
         for (int i = 0; i < default(TSweep).Count; i++)
         {
-            int cand = Unsafe.Add(ref head, (key + (i << 3)) & mask);
+            int cand = Unsafe.Add(ref head, (nuint)(uint)((key + (i << 3)) & mask));
             if (cand == int.MinValue) continue;
             int ci = (int)(cand - bufBase);   // live entries are readable (Slide clears the rest)
             if (bestLen >= maxLen) break;
-            if (Unsafe.Add(ref bufRef, ci + bestLen) != cmp) continue;
+            if (Unsafe.Add(ref bufRef, (nuint)(uint)(ci + bestLen)) != cmp) continue;
             int len = CommonLength(ci, idx, maxLen);
             if (len < MinMatch) continue;
             c = cand;
@@ -1778,12 +1778,12 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 outDist = distance;
                 outScore = score;
                 bestLen = len;
-                if (len < maxLen) cmp = Unsafe.Add(ref bufRef, idx + len);
+                if (len < maxLen) cmp = Unsafe.Add(ref bufRef, (nuint)(uint)(idx + len));
             }
         }
         // 3. The prefix dictionary, when nothing was found (cold).
         if (bestScore == MinScore && haveDict) QuickDictionary(key, idx, bestLen, cmp, maxLen, vpos, out outLen, out outDist, out outScore);
-        Unsafe.Add(ref head, storeSlot) = (int)vpos;
+        Unsafe.Add(ref head, (nuint)(uint)storeSlot) = (int)vpos;
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
@@ -2150,14 +2150,14 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             long bitPos0 = _writer.BitPosition;
             int bytePos = (int)(bitPos0 >> 3);
             int accBits = (int)(bitPos0 & 7);
-            ulong acc = Unsafe.Add(ref storage, bytePos);
+            ulong acc = Unsafe.Add(ref storage, (nuint)(uint)bytePos);
             int numCommands = _numCommands;
             for (int c = 0; c < numCommands; c++)
             {
-                ref Command cmd = ref Unsafe.Add(ref commands, c);
+                ref Command cmd = ref Unsafe.Add(ref commands, (nuint)(uint)c);
                 int cmdCode = cmd.CmdPrefix;
                 ref readonly CommandLut.Entry lut = ref CommandLut.Table[cmdCode];
-                uint cc = Unsafe.Add(ref cmdCodes, cmdCode);
+                uint cc = Unsafe.Add(ref cmdCodes, (nuint)(uint)cmdCode);
                 int copyLen = cmd.CopyLength == 0 ? 4 : cmd.CopyLenCode;
                 ulong insExtra = (ulong)(cmd.InsertLength - lut.InsertOffset);
                 ulong copyExtra = (ulong)(copyLen - lut.CopyOffset);
@@ -2174,14 +2174,14 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 {
                     acc |= (ulong)(cc & 0xFFFF) << accBits;
                     accBits += depth;
-                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, (nuint)(uint)bytePos), acc);
                     bytePos += accBits >> 3;
                     acc >>= accBits & ~7;
                     accBits &= 7;
                     acc |= extra << accBits;
                     accBits += extraBits;
                 }
-                Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, (nuint)(uint)bytePos), acc);
                 bytePos += accBits >> 3;
                 acc = (accBits >> 3) == 8 ? 0 : acc >> (accBits & ~7);
                 accBits &= 7;
@@ -2189,21 +2189,21 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 if (insertLength != 0)
                 {
                     // At most 15 bits per literal, flushed four bytes at a time.
-                    ref byte lit = ref Unsafe.Add(ref bufRef, pos);
+                    ref byte lit = ref Unsafe.Add(ref bufRef, (nuint)(uint)pos);
                     for (int j = 0; j < insertLength; j++)
                     {
-                        uint lc = Unsafe.Add(ref litCode, Unsafe.Add(ref lit, j));
+                        uint lc = Unsafe.Add(ref litCode, Unsafe.Add(ref lit, (nuint)(uint)j));
                         acc |= (ulong)(lc & 0xFFFF) << accBits;
                         accBits += (int)(lc >> 16);
                         if (accBits >= 32)
                         {
-                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                            Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, (nuint)(uint)bytePos), acc);
                             bytePos += 4;
                             acc >>= 32;
                             accBits -= 32;
                         }
                     }
-                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, (nuint)(uint)bytePos), acc);
                     bytePos += accBits >> 3;
                     acc >>= accBits & ~7;
                     accBits &= 7;
@@ -2212,18 +2212,18 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 if (cmd.CopyLength != 0 && cmdCode >= 128)
                 {
                     // Distance prefix and its extra bits in one write (at most 15 + 30 bits).
-                    uint dc = Unsafe.Add(ref distCodes, cmd.DistPrefix & 0x3FF);
+                    uint dc = Unsafe.Add(ref distCodes, (nuint)(uint)(cmd.DistPrefix & 0x3FF));
                     int ddepth = (int)(dc >> 16);
                     acc |= (((ulong)cmd.DistExtra << ddepth) | (dc & 0xFFFF)) << accBits;
                     accBits += ddepth + (cmd.DistPrefix >> 10);
-                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, (nuint)(uint)bytePos), acc);
                     bytePos += accBits >> 3;
                     acc >>= accBits & ~7;
                     accBits &= 7;
                 }
                 pos += cmd.CopyLen;
             }
-            Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, (nuint)(uint)bytePos), acc);
             long bitPos = ((long)bytePos << 3) + accBits;
             _writer.SetBitPosition(bitPos);
         }
