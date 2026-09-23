@@ -172,6 +172,12 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     /// <summary>Never shrink the quick table below this: collisions cost more than the fill saves.</summary>
     private const int MinQuickHashBits = 10;
     private int _distPushed;
+    /// <summary>Static-dictionary probes in the bucket parser, with the reference's give-up rule (fewer than one hit per 128 lookups).</summary>
+    private readonly bool _staticDictionary;
+    private long _dictNumLookups;
+    private long _dictNumMatches;
+    private readonly ushort[] _sdWords = Array.Empty<ushort>();
+    private readonly byte[] _sdLengths = Array.Empty<byte>();
 
     private readonly int _quality;
     private readonly long _sizeHint;
@@ -261,6 +267,13 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             _maxCodableDistance = DistanceParams.Create(0, 0, _largeWindow).MaxDistance;
             _concatenable = options.Concatenable;
             _pool = options.Pool ?? ArrayPool<byte>.Shared;
+            // A concatenable fragment cannot know its position in the joined stream, which dictionary distances depend on.
+            _staticDictionary = _q.UseBuckets && !_concatenable;
+            if (_staticDictionary)
+            {
+                _sdWords = StaticDictionaryHash.Words;
+                _sdLengths = StaticDictionaryHash.Lengths;
+            }
             // Sized so a compressed block never grows the storage; the pool hands back dirty memory, which the
             // writer tolerates (every store zeroes the bytes ahead of the write position).
             _writer = new BitWriter(_pool, _blockSize + (_blockSize >> 2) + 1024);
@@ -906,8 +919,9 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         return (int)(maxDistance - cand);
     }
 
-    private bool FindMatch(long vpos, int maxLen, out int bestLen, out int bestDist, out int bestScore, out int hash)
+    private bool FindMatch(long vpos, int maxLen, out int bestLen, out int bestDist, out int bestScore, out int hash, out int lenCode)
     {
+        lenCode = 0;
         bestLen = 0;
         bestDist = 0;
         bestScore = MinScore;
@@ -987,8 +1001,53 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             }
         }
         if (_dictBuckets.Length != 0) ProbeDictionary(h, idx, cur, maxLen, vpos, ref bestLen, ref bestDist, ref bestScore);
+        if (bestScore == MinScore && _staticDictionary) SearchStaticDictionary(idx, cur, maxLen, vpos, ref bestLen, ref bestDist, ref bestScore, ref lenCode);
         return bestLen != 0;
     }
+
+    /// <summary>
+    /// The reference's SearchInStaticDictionary with its TestStaticDictionaryItem: two slots for the hash of the next
+    /// four bytes, each one word, taken whole or with up to nine bytes cut from its end. Gives up for good once fewer
+    /// than one lookup in 128 has matched.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void SearchStaticDictionary(int idx, uint cur, int maxLen, long vpos, ref int bestLen, ref int bestDist, ref int bestScore, ref int lenCode)
+    {
+        if (_dictNumMatches < (_dictNumLookups >> 7)) return;
+        int key = StaticDictionaryHash.Hash14(cur) << 1;
+        // Dictionary words sit beyond the window and the prefix dictionary.
+        long dictionaryDistance = Math.Min(vpos, _maxBackward) + _dictLength;
+        ReadOnlySpan<byte> dict = StaticDictionary.Data;
+        ReadOnlySpan<byte> sizeBits = StaticDictionary.SizeBitsByLength;
+        ReadOnlySpan<int> offsets = StaticDictionary.OffsetsByLength;
+        ref byte input = ref Unsafe.Add(ref MemoryMarshal.GetReference(_buf.AsSpan()), idx);
+        for (int i = 0; i < 2; ++i, ++key)
+        {
+            _dictNumLookups++;
+            int len = _sdLengths[key];
+            if (len == 0 || len > maxLen) continue;
+            int wordIdx = _sdWords[key];
+            ReadOnlySpan<byte> word = dict.Slice(offsets[len] + len * wordIdx, len);
+            int matchLen = 0;
+            while (matchLen < len && word[matchLen] == Unsafe.Add(ref input, matchLen)) matchLen++;
+            // Only the identity and the omit-last-1..9 transforms are tried.
+            if (matchLen + 10 <= len || matchLen == 0) continue;
+            int cut = len - matchLen;
+            int transformId = (cut << 2) + (int)((CutoffTransforms >> (cut * 6)) & 0x3F);
+            long backward = dictionaryDistance + 1 + wordIdx + ((long)transformId << sizeBits[len]);
+            if (backward > _maxCodableDistance) continue;
+            int score = Score(matchLen, (int)backward);
+            if (score < bestScore) continue;
+            bestLen = matchLen;
+            bestDist = (int)backward;
+            bestScore = score;
+            lenCode = len;
+            _dictNumMatches++;
+        }
+    }
+
+    /// <summary>Transform ids of the OmitLast(N) transforms, 6 bits per N (the reference's kCutoffTransforms).</summary>
+    private const ulong CutoffTransforms = 0x071B520ADA2D3200UL;
 
     /// <summary>Sweeps the prefix-dictionary bucket for hash <paramref name="h"/>.</summary>
     private void ProbeDictionary(int h, int idx, uint cur, int maxLen, long vpos, ref int bestLen, ref int bestDist, ref int bestScore)
@@ -1096,7 +1155,13 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     }
 
     /// <summary>Records a command and counts its symbols; <paramref name="literalIdx"/> is the buffer index of the literal run.</summary>
-    private void AddCommand(int literalIdx, int insertLength, int copyLength, int distance)
+    private void AddCommand(int literalIdx, int insertLength, int copyLength, int distance) => AddCommand(literalIdx, insertLength, copyLength, distance, 0);
+
+    /// <summary>
+    /// As above; a nonzero <paramref name="lenCode"/> marks a static-dictionary reference, whose length code is the
+    /// word's length and whose distance is never a cached one and never enters the cache.
+    /// </summary>
+    private void AddCommand(int literalIdx, int insertLength, int copyLength, int distance, int lenCode)
     {
         if (_numCommands == _commands.Length) Array.Resize(ref _commands, _commands.Length * 2);
         if (insertLength != 0)
@@ -1120,6 +1185,10 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         if (copyLength == 0)
         {
             code = 0; // unused
+        }
+        else if (lenCode != 0)
+        {
+            code = distance + Constants.NumDistanceShortCodes - 1;
         }
         else
         {
@@ -1145,7 +1214,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         }
         else
         {
-            copyCode = GetCopyLengthCode(copyLength);
+            copyCode = GetCopyLengthCode(lenCode != 0 ? lenCode : copyLength);
             implicitDistance = code == 0;
             PrefixEncodeCopyDistance(code, out int dcode, out int nExtra, out distExtra);
             distPrefix = (ushort)(dcode | (nExtra << 10));
@@ -1155,7 +1224,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         if (copyLength != 0 && cmdCode >= 128) _distHisto[distPrefix & 0x3FF]++;
         _commands[_numCommands++] = new Command
         {
-            InsertLength = insertLength, CopyLength = copyLength,
+            InsertLength = insertLength, CopyLength = lenCode != 0 ? copyLength | (((lenCode - copyLength) & 0x7F) << 25) : copyLength,
             CmdPrefix = (ushort)cmdCode, DistPrefix = distPrefix, DistExtra = distExtra,
         };
     }
@@ -1174,7 +1243,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         while (pos < end)
         {
             int maxLen = (int)Math.Min(end - pos, MaxCopyLength);
-            if (!FindMatch(pos, maxLen, out int len, out int dist, out int score, out int h))
+            if (!FindMatch(pos, maxLen, out int len, out int dist, out int score, out int h, out int lenCode))
             {
                 if (h >= 0) InsertBucket(h, pos);
                 pos++;
@@ -1190,17 +1259,18 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             if (lazy && len < 16 && pos + 1 < end)
             {
                 int maxLen2 = (int)Math.Min(end - pos - 1, MaxCopyLength);
-                if (FindMatch(pos + 1, maxLen2, out int len2, out int dist2, out int score2, out int h2) && score2 >= score + 175)
+                if (FindMatch(pos + 1, maxLen2, out int len2, out int dist2, out int score2, out int h2, out int lenCode2) && score2 >= score + 175)
                 {
                     // Emit the current byte as a literal and take the better match at pos + 1.
                     InsertBucket(h2, pos + 1);
                     pos++;
                     len = len2;
                     dist = dist2;
+                    lenCode = lenCode2;
                 }
             }
             applyRandom = pos + 2 * len + spree;
-            AddCommand(Index(insertStart), (int)(pos - insertStart), len, dist);
+            AddCommand(Index(insertStart), (int)(pos - insertStart), len, dist, lenCode);
             // Hash the covered positions so later repeats of the match are found (bounded for long matches).
             int limit = Math.Min(len, nice);
             for (int k = 1; k < limit; k++)
@@ -1723,7 +1793,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 ref readonly CommandLut.Entry lut = ref CommandLut.Table[cmdCode];
                 uint cc = Unsafe.Add(ref cmdCodes, cmdCode);
                 bitPos = BitWriter.Put(ref storage, bitPos, (int)(cc >> 16), cc & 0xFFFF);
-                int copyLen = cmd.CopyLength == 0 ? 4 : cmd.CopyLength;
+                int copyLen = cmd.CopyLength == 0 ? 4 : cmd.CopyLenCode;
                 ulong insExtra = (ulong)(cmd.InsertLength - lut.InsertOffset);
                 ulong copyExtra = (ulong)(copyLen - lut.CopyOffset);
                 bitPos = BitWriter.Put(ref storage, bitPos, lut.InsertExtraBits + lut.CopyExtraBits, (copyExtra << lut.InsertExtraBits) | insExtra);
@@ -1736,7 +1806,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                     int depth = (int)(dc >> 16);
                     bitPos = BitWriter.Put(ref storage, bitPos, depth + (cmd.DistPrefix >> 10), ((ulong)cmd.DistExtra << depth) | (dc & 0xFFFF));
                 }
-                pos += cmd.CopyLength;
+                pos += cmd.CopyLen;
             }
             _writer.SetBitPosition(bitPos);
         }
