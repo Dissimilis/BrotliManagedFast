@@ -56,7 +56,7 @@ internal readonly struct QualityParams
     public static QualityParams For(int quality) => quality switch
     {
         0 => new QualityParams(15, 1, false, 16, 16, 2),
-        1 => new QualityParams(16, 2, false, 24, 18, 1),
+        1 => new QualityParams(16, 2, false, 24, 17, 1),
         2 => new QualityParams(18, 4, false, 32, 16, 1),
         3 => new QualityParams(17, 8, false, 48, 16, 1, sweep: 2),
         4 => new QualityParams(18, 16, true, 64, 16, 1, sweep: 4),
