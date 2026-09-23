@@ -151,32 +151,37 @@ internal static class MetaBlockBuilder
         return ZopfliParser.IsMostlyUtf8(buf, start, length) ? 2 : 3;   // CONTEXT_UTF8 : CONTEXT_SIGNED
     }
 
-    private static bool ComputeDistanceCost(Command[] cmds, int numCommands, in DistanceParams origParams, in DistanceParams newParams, out double cost, Histogram tmp)
+    private static bool ComputeDistanceCost(Command[] cmds, int numCommands, long[] distances, long maxDistanceCode,
+        in DistanceParams origParams, in DistanceParams newParams, out double cost, Histogram tmp)
     {
         bool equalParams = origParams.PostfixBits == newParams.PostfixBits && origParams.NumDirectCodes == newParams.NumDirectCodes;
         double extraBits = 0.0;
         tmp.Clear();
         cost = 0;
-        for (int i = 0; i < numCommands; i++)
+        if (equalParams)
         {
-            ref Command cmd = ref cmds[i];
-            if (cmd.CopyLen != 0 && cmd.CmdPrefix >= 128)
+            for (int i = 0; i < numCommands; i++)
             {
-                ushort distPrefix;
-                if (equalParams)
+                ref Command cmd = ref cmds[i];
+                if (cmd.CopyLen != 0 && cmd.CmdPrefix >= 128)
                 {
-                    distPrefix = cmd.DistPrefix;
+                    tmp.Add(cmd.DistPrefix & 0x3FF);
+                    extraBits += cmd.DistPrefix >> 10;
                 }
-                else
-                {
-                    long distance = origParams.RestoreDistanceCode(cmd.DistPrefix, cmd.DistExtra);
-                    if (distance > newParams.MaxDistance) return false;
-                    // The symbol must fit the histogram the caller sized from AlphabetSizeLimit.
-                    DistanceParams.PrefixEncodeCopyDistance(distance, newParams.NumDirectCodes, newParams.PostfixBits, out int code, out int nExtra, out _);
-                    distPrefix = (ushort)(code | (nExtra << 10));
-                }
-                tmp.Add(distPrefix & 0x3FF);
-                extraBits += distPrefix >> 10;
+            }
+        }
+        else
+        {
+            // Every distance within the candidate's range, or the candidate is out.
+            if (maxDistanceCode > newParams.MaxDistance) return false;
+            int ndirect = newParams.NumDirectCodes;
+            int npostfix = newParams.PostfixBits;
+            for (int i = 0; i < distances.Length; i++)
+            {
+                // The symbol must fit the histogram the caller sized from AlphabetSizeLimit.
+                DistanceParams.PrefixEncodeCopyDistance(distances[i], ndirect, npostfix, out int code, out int nExtra, out _);
+                tmp.Add(code);
+                extraBits += nExtra;
             }
         }
         cost = BitCost.PopulationCost(tmp) + extraBits;
@@ -203,6 +208,25 @@ internal static class MetaBlockBuilder
     public static DistanceParams ChooseDistanceParams(Command[] cmds, int numCommands, in DistanceParams orig, bool largeWindow)
     {
         var tmp = new Histogram(544);
+        // Every candidate re-codes the same distances: restore them once.
+        int numDist = 0;
+        for (int i = 0; i < numCommands; i++)
+        {
+            ref Command cmd = ref cmds[i];
+            if (cmd.CopyLen != 0 && cmd.CmdPrefix >= 128) numDist++;
+        }
+        long[] distances = new long[numDist];
+        long maxDistanceCode = 0;
+        for (int i = 0, k = 0; i < numCommands; i++)
+        {
+            ref Command cmd = ref cmds[i];
+            if (cmd.CopyLen != 0 && cmd.CmdPrefix >= 128)
+            {
+                long d = orig.RestoreDistanceCode(cmd.DistPrefix, cmd.DistExtra);
+                distances[k++] = d;
+                if (d > maxDistanceCode) maxDistanceCode = d;
+            }
+        }
         DistanceParams best = orig;
         bool checkOrig = true;
         double bestDistCost = 1e99;
@@ -216,7 +240,7 @@ internal static class MetaBlockBuilder
                 int ndirect = ndirectMsb << npostfix;
                 DistanceParams candidate = DistanceParams.Create(npostfix, ndirect, largeWindow);
                 if (npostfix == orig.PostfixBits && ndirect == orig.NumDirectCodes) checkOrig = false;
-                if (!ComputeDistanceCost(cmds, numCommands, orig, candidate, out double distCost, tmp)) continue;
+                if (!ComputeDistanceCost(cmds, numCommands, distances, maxDistanceCode, orig, candidate, out double distCost, tmp)) continue;
                 if (distCost >= bestDistCost) continue;
                 bestDistCost = distCost;
                 best = candidate;
@@ -224,7 +248,7 @@ internal static class MetaBlockBuilder
         }
         if (checkOrig)
         {
-            ComputeDistanceCost(cmds, numCommands, orig, orig, out double distCost, tmp);
+            ComputeDistanceCost(cmds, numCommands, distances, maxDistanceCode, orig, orig, out double distCost, tmp);
             if (distCost < bestDistCost) best = orig;
         }
         RecomputeDistancePrefixes(cmds, numCommands, orig, best);
