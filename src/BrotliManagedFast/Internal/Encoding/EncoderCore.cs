@@ -189,6 +189,14 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     private readonly int _hashShift;
     private int[] _buckets;
     private ushort[] _bucketNum;
+    /// <summary>
+    /// Eight more hash bits per bucket slot, beside <see cref="_buckets"/>, for four-byte keys in buckets of up to 64
+    /// slots (the reference's h58 shape): a slot whose tag differs cannot hold the same four bytes, so the search
+    /// compares a bucket's tags at once and visits only the slots that agree. Empty otherwise.
+    /// </summary>
+    private byte[] _tags = Array.Empty<byte>();
+    // Offset of the first tag in _tags that starts a cache line, so a bucket's tags never straddle two.
+    private int _tagBase;
     private readonly int _slotBits;
     private readonly int _slotMask;
     // Prefix dictionary positions get their own tables so stream positions cannot evict them:
@@ -441,6 +449,14 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     {
         _bucketHashChosen = true;
         _bucketHashFive = LooksLikeText(_buf, Index(start), length);
+        // Binary data fills its buckets with candidates that share only the bucket: 22 to 28 percent of a DLL's are
+        // true four-byte matches. Tags cut its walk to a third at qualities 5 and 6; from 7 on, where buckets hold 64
+        // slots and more, a map tile (60 percent true) lost more than the DLL gained.
+        if (!_bucketHashFive && _slotBits <= 5 && TagsAccelerated)
+        {
+            _tags = ArrayPool<byte>.Shared.Rent((1 << (_q.BucketBits + _slotBits)) + 64);
+            _tagBase = AlignmentOffset(_tags);
+        }
         if (_dictLength < MinMatch) return;
         _dictBuckets = new int[_buckets.Length];
         _dictBucketNum = new ushort[1 << _q.BucketBits];
@@ -448,7 +464,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         int keyLength = _bucketHashFive ? 5 : MinMatch;
         for (long p = FirstIndexableDictionaryPosition(); p <= -keyLength; p++)
         {
-            int h = _bucketHashFive ? BucketHash<BucketHash5>(Index(p)) : BucketHash<BucketHash4>(Index(p));
+            int h = (int)((_bucketHashFive ? BucketKey<BucketHash5>(Index(p)) : BucketKey<BucketHash4>(Index(p))) >> _hashShift);
             ushort n = _dictBucketNum[h];
             _dictBuckets[(h << _slotBits) + (n & _slotMask)] = (int)p;
             _dictBucketNum[h] = (ushort)(n + 1);
@@ -528,6 +544,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             ArrayPool<ushort>.Shared.Return(_cmdBits);
             ArrayPool<byte>.Shared.Return(_distDepth);
             ArrayPool<ushort>.Shared.Return(_distBits);
+        }
+        if (_tags is { Length: not 0 })
+        {
+            ArrayPool<byte>.Shared.Return(_tags);
+            _tags = Array.Empty<byte>();
         }
         if (_buckets is { Length: not 0 })
         {
@@ -730,16 +751,19 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint Hash4(byte[] b, int i) => Read32(b, i) * 0x1E35A7BDu;
 
-    /// <summary>Bucket of the key at <paramref name="i"/>: four bytes, or five as in the reference's H6 (read as four and one, so nothing past the key is touched).</summary>
+    /// <summary>
+    /// Hash of the key at <paramref name="i"/>, 32 bits: its top bits pick the bucket and the eight below them are the
+    /// slot's tag. Four bytes, or five as in the reference's H6 (read as four and one, so nothing past the key is touched).
+    /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private int BucketHash<THash>(int i) where THash : struct, IBucketHash
+    private uint BucketKey<THash>(int i) where THash : struct, IBucketHash
     {
         if (default(THash).FiveBytes)
         {
             ulong w = Read32(_buf, i) | ((ulong)Unsafe.Add(ref MemoryMarshal.GetReference(_buf.AsSpan()), i + 4) << 32);
-            return (int)(((w << 24) * GreedyHashMul) >> (64 - _q.BucketBits));
+            return (uint)(((w << 24) * GreedyHashMul) >> 32);
         }
-        return (int)(Hash4(_buf, i) >> _hashShift);
+        return Hash4(_buf, i);
     }
 
     /// <summary>Hash of the low <see cref="GreedyHashBytes"/> bytes of <paramref name="w"/> into 64 - <paramref name="shift64"/> bits.</summary>
@@ -771,10 +795,13 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void InsertBucket(int h, long vpos)
+    private void InsertBucket<THash>(uint key, long vpos) where THash : struct, IBucketHash
     {
+        int h = (int)(key >> _hashShift);
         ushort n = _bucketNum[h];
-        _buckets[(h << _slotBits) + (n & _slotMask)] = (int)vpos;
+        int slot = (h << _slotBits) + (n & _slotMask);
+        _buckets[slot] = (int)vpos;
+        if (!default(THash).FiveBytes && _tags.Length != 0) _tags[_tagBase + slot] = (byte)(key >> (_hashShift - 8));
         _bucketNum[h] = (ushort)(n + 1);
     }
 
@@ -1056,7 +1083,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         return (int)(maxDistance - cand);
     }
 
-    private bool FindMatch<THash>(long vpos, int maxLen, out int bestLen, out int bestDist, out int bestScore, out int hash, out int lenCode)
+    private bool FindMatch<THash>(long vpos, int maxLen, out int bestLen, out int bestDist, out int bestScore, out long hash, out int lenCode)
         where THash : struct, IBucketHash
     {
         lenCode = 0;
@@ -1070,8 +1097,9 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         uint cur = Read32(buf, idx);
         // A five-byte key needs five bytes: with four left only the cached distances and the dictionary are tried.
         bool keyed = !default(THash).FiveBytes || maxLen >= 5;
-        int h = keyed ? BucketHash<THash>(idx) : 0;
-        hash = keyed ? h : -1;
+        uint key = keyed ? BucketKey<THash>(idx) : 0;
+        int h = (int)(key >> _hashShift);
+        hash = keyed ? key : -1;
 #if NET7_0_OR_GREATER
         // The bucket line is touched only after the cached-distance probes below. At the deep
         // geometry the table is far larger than cache, so start the fetch now and let the probe
@@ -1083,6 +1111,13 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 fixed (int* bp = &_buckets[h << _slotBits])
                 {
                     System.Runtime.Intrinsics.X86.Sse.Prefetch0(bp);
+                }
+                if (!default(THash).FiveBytes && _tags.Length != 0)
+                {
+                    fixed (byte* tp = &_tags[_tagBase + (h << _slotBits)])
+                    {
+                        System.Runtime.Intrinsics.X86.Sse.Prefetch0(tp);
+                    }
                 }
             }
         }
@@ -1119,6 +1154,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         int slots = Math.Min(n, 1 << _slotBits);
         ref int bucket = ref Unsafe.Add(ref MemoryMarshal.GetReference(_buckets.AsSpan()), h << _slotBits);
         ref byte bufRef = ref bufRef0;
+        if (!default(THash).FiveBytes && _tags.Length != 0)
+        {
+            TaggedSearch(ref bucket, h, (byte)(key >> (_hashShift - 8)), n, vpos, idx, cur, maxLen, minCand, ref bestLen, ref bestDist, ref bestScore);
+            slots = 0;
+        }
         // Newest-first: the byte-at-bestLen filter below relies on the nearest equal-length candidate coming first.
         for (int k = 1; k <= slots; k++)
         {
@@ -1190,6 +1230,90 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
 
     /// <summary>Transform ids of the OmitLast(N) transforms, 6 bits per N (the reference's kCutoffTransforms).</summary>
     private const ulong CutoffTransforms = 0x071B520ADA2D3200UL;
+
+    /// <summary>
+    /// The bucket walk with tags: one vector compare finds the slots whose tag agrees, and those are visited newest
+    /// first, the order and the candidates of the plain walk minus the ones that cannot match.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void TaggedSearch(ref int bucket, int h, byte tag, int n, long vpos, int idx, uint cur, int maxLen, long minCand,
+        ref int bestLen, ref int bestDist, ref int bestScore)
+    {
+        int w = 1 << _slotBits;
+        int rot = n & (w - 1);
+        ref byte tags = ref Unsafe.Add(ref MemoryMarshal.GetReference(_tags.AsSpan()), _tagBase + (h << _slotBits));
+        ulong m = TagMask(ref tags, w, tag);
+        // Rotate so bit b stands for slot (b + rot) mod w: the oldest slot at bit 0, the newest at bit w - 1.
+        ulong r = ((m >> rot) | (m << (w - rot))) & ((1UL << w) - 1);
+        // Fewer inserts than slots: only the newest n slots have been written.
+        if (n < w) r &= ~((1UL << (w - n)) - 1);
+        ref byte bufRef = ref MemoryMarshal.GetReference(_buf.AsSpan());
+        byte[] buf = _buf;
+        while (r != 0)
+        {
+            int b = 63 - LeadingZeroCount(r);
+            r ^= 1UL << b;
+            long c = Unsafe.Add(ref bucket, (b + rot) & (w - 1));
+            if (c >= vpos) continue;
+            if (c < minCand && c >= 0) break;          // entries only get older from here
+            int ci = Index(c);
+            if (ci < 0) break;
+            if (bestLen >= maxLen) break;
+            if (Unsafe.Add(ref bufRef, ci + bestLen) != Unsafe.Add(ref bufRef, idx + bestLen)) continue;
+            if (Read32(buf, ci) != cur) continue;
+            int len = MinMatch + CommonLength(ci + MinMatch, idx + MinMatch, maxLen - MinMatch);
+            int distance = DistanceFor(vpos, c);
+            if (distance <= 0 || distance > Constants.MaxAllowedDistance) continue;
+            int score = Score(len, distance);
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestLen = len;
+                bestDist = distance;
+                if (len >= _q.NiceLength) break;
+            }
+        }
+    }
+
+#if NET7_0_OR_GREATER
+    private static bool TagsAccelerated => Vector128.IsHardwareAccelerated;
+#else
+    private const bool TagsAccelerated = false;
+#endif
+
+    /// <summary>
+    /// Bytes from the start of <paramref name="a"/> to its first 64-byte boundary. Arrays this large live on the
+    /// large-object heap, which is not compacted unless an application asks for it; if it is, only the alignment
+    /// is lost.
+    /// </summary>
+    private static unsafe int AlignmentOffset(byte[] a)
+    {
+        fixed (byte* p = a)
+        {
+            return (int)((64 - ((nuint)p & 63)) & 63);
+        }
+    }
+
+    /// <summary>Bit s set when tags[s] equals <paramref name="tag"/>, for s below <paramref name="w"/> (16 or 32).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong TagMask(ref byte tags, int w, byte tag)
+    {
+#if NET7_0_OR_GREATER
+        if (Vector128.IsHardwareAccelerated)
+        {
+            Vector128<byte> t = Vector128.Create(tag);
+            ulong lo = Vector128.Equals(Vector128.LoadUnsafe(ref tags), t).ExtractMostSignificantBits();
+            if (w == 16) return lo;
+            return lo | ((ulong)Vector128.Equals(Vector128.LoadUnsafe(ref tags, 16), t).ExtractMostSignificantBits() << 16);
+        }
+#endif
+        ulong result = 0;
+        for (int k = 0; k < w; k++)
+        {
+            if (Unsafe.Add(ref tags, k) == tag) result |= 1UL << k;
+        }
+        return result;
+    }
 
     /// <summary>Sweeps the prefix-dictionary bucket for hash <paramref name="h"/>.</summary>
     private void ProbeDictionary(int h, int idx, uint cur, int maxLen, long vpos, ref int bestLen, ref int bestDist, ref int bestScore)
@@ -1397,27 +1521,27 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         while (pos < end)
         {
             int maxLen = (int)Math.Min(end - pos, MaxCopyLength);
-            if (!FindMatch<THash>(pos, maxLen, out int len, out int dist, out int score, out int h, out int lenCode))
+            if (!FindMatch<THash>(pos, maxLen, out int len, out int dist, out int score, out long h, out int lenCode))
             {
-                if (h >= 0) InsertBucket(h, pos);
+                if (h >= 0) InsertBucket<THash>((uint)h, pos);
                 pos++;
                 if (pos > applyRandom)
                 {
                     int step = pos > applyRandom + 4 * spree ? 4 : 2;
                     long jump = Math.Min(pos + 4 * step, end - keyLength);
-                    for (; pos < jump; pos += step) InsertBucket(BucketHash<THash>(Index(pos)), pos);
+                    for (; pos < jump; pos += step) InsertBucket<THash>(BucketKey<THash>(Index(pos)), pos);
                 }
                 continue;
             }
-            if (h >= 0) InsertBucket(h, pos);
+            if (h >= 0) InsertBucket<THash>((uint)h, pos);
             // The reference's lazy matching: up to four literals in a row while the next byte's match scores clearly
             // better, at any length (a length gate here cost 0.3 percent of output).
             for (int delayed = 0; lazy && delayed < 4 && pos + 1 + MinMatch <= end; delayed++)
             {
                 int maxLen2 = (int)Math.Min(end - pos - 1, MaxCopyLength);
-                if (!FindMatch<THash>(pos + 1, maxLen2, out int len2, out int dist2, out int score2, out int h2, out int lenCode2) || score2 < score + 175) break;
+                if (!FindMatch<THash>(pos + 1, maxLen2, out int len2, out int dist2, out int score2, out long h2, out int lenCode2) || score2 < score + 175) break;
                 // Emit the current byte as a literal and take the better match at pos + 1.
-                if (h2 >= 0) InsertBucket(h2, pos + 1);
+                if (h2 >= 0) InsertBucket<THash>((uint)h2, pos + 1);
                 pos++;
                 len = len2;
                 dist = dist2;
@@ -1431,7 +1555,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             for (int k = 1; k < limit; k++)
             {
                 long p = pos + k;
-                if (p + keyLength <= end) InsertBucket(BucketHash<THash>(Index(p)), p);
+                if (p + keyLength <= end) InsertBucket<THash>(BucketKey<THash>(Index(p)), p);
             }
             pos += len;
             insertStart = pos;
