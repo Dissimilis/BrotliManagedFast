@@ -170,8 +170,8 @@ internal sealed partial class EncoderCore
         if (insertLen < 6)
         {
             int code = insertLen + 40;
-            Unsafe.Add(ref cmd, 128 + code)++;
-            return PutCode(ref st, bp, Unsafe.Add(ref cmd, code));
+            Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
+            return PutCode(ref st, bp, Unsafe.Add(ref cmd, (nuint)(uint)code));
         }
         if (insertLen < 130)
         {
@@ -179,16 +179,16 @@ internal sealed partial class EncoderCore
             int nbits = Log2Floor((uint)tail) - 1;
             int prefix = tail >> nbits;
             int code = (nbits << 1) + prefix + 42;
-            Unsafe.Add(ref cmd, 128 + code)++;
-            return PutCode(ref st, bp, Unsafe.Add(ref cmd, code), nbits, (uint)(tail - (prefix << nbits)));
+            Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
+            return PutCode(ref st, bp, Unsafe.Add(ref cmd, (nuint)(uint)code), nbits, (uint)(tail - (prefix << nbits)));
         }
         if (insertLen < 2114)
         {
             int tail = insertLen - 66;
             int nbits = Log2Floor((uint)tail);
             int code = nbits + 50;
-            Unsafe.Add(ref cmd, 128 + code)++;
-            return PutCode(ref st, bp, Unsafe.Add(ref cmd, code), nbits, (uint)(tail - (1 << nbits)));
+            Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
+            return PutCode(ref st, bp, Unsafe.Add(ref cmd, (nuint)(uint)code), nbits, (uint)(tail - (1 << nbits)));
         }
         Unsafe.Add(ref cmd, 128 + 61)++;
         return PutCode(ref st, bp, Unsafe.Add(ref cmd, 61), 12, (uint)(insertLen - 2114));
@@ -211,8 +211,8 @@ internal sealed partial class EncoderCore
         if (copyLen < 10)
         {
             int code = copyLen + 14;
-            Unsafe.Add(ref cmd, 128 + code)++;
-            return PutCode(ref st, bp, Unsafe.Add(ref cmd, code));
+            Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
+            return PutCode(ref st, bp, Unsafe.Add(ref cmd, (nuint)(uint)code));
         }
         if (copyLen < 134)
         {
@@ -220,16 +220,16 @@ internal sealed partial class EncoderCore
             int nbits = Log2Floor((uint)tail) - 1;
             int prefix = tail >> nbits;
             int code = (nbits << 1) + prefix + 20;
-            Unsafe.Add(ref cmd, 128 + code)++;
-            return PutCode(ref st, bp, Unsafe.Add(ref cmd, code), nbits, (uint)(tail - (prefix << nbits)));
+            Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
+            return PutCode(ref st, bp, Unsafe.Add(ref cmd, (nuint)(uint)code), nbits, (uint)(tail - (prefix << nbits)));
         }
         if (copyLen < 2118)
         {
             int tail = copyLen - 70;
             int nbits = Log2Floor((uint)tail);
             int code = nbits + 28;
-            Unsafe.Add(ref cmd, 128 + code)++;
-            return PutCode(ref st, bp, Unsafe.Add(ref cmd, code), nbits, (uint)(tail - (1 << nbits)));
+            Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
+            return PutCode(ref st, bp, Unsafe.Add(ref cmd, (nuint)(uint)code), nbits, (uint)(tail - (1 << nbits)));
         }
         Unsafe.Add(ref cmd, 128 + 39)++;
         return PutCode(ref st, bp, Unsafe.Add(ref cmd, 39), 24, (uint)(copyLen - 2118));
@@ -241,8 +241,8 @@ internal sealed partial class EncoderCore
         if (copyLen < 12)
         {
             int code = copyLen - 4;
-            Unsafe.Add(ref cmd, 128 + code)++;
-            return PutCode(ref st, bp, Unsafe.Add(ref cmd, code));
+            Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
+            return PutCode(ref st, bp, Unsafe.Add(ref cmd, (nuint)(uint)code));
         }
         if (copyLen < 72)
         {
@@ -250,17 +250,17 @@ internal sealed partial class EncoderCore
             int nbits = Log2Floor((uint)tail) - 1;
             int prefix = tail >> nbits;
             int code = (nbits << 1) + prefix + 4;
-            Unsafe.Add(ref cmd, 128 + code)++;
-            return PutCode(ref st, bp, Unsafe.Add(ref cmd, code), nbits, (uint)(tail - (prefix << nbits)));
+            Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
+            return PutCode(ref st, bp, Unsafe.Add(ref cmd, (nuint)(uint)code), nbits, (uint)(tail - (prefix << nbits)));
         }
         // Long copies have no implicit-distance command code: an explicit "last distance" symbol follows.
         if (copyLen < 136)
         {
             int tail = copyLen - 8;
             int code = (tail >> 5) + 30;
-            Unsafe.Add(ref cmd, 128 + code)++;
+            Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
             Unsafe.Add(ref cmd, 128 + 64)++;
-            bp = PutCode(ref st, bp, Unsafe.Add(ref cmd, code), 5, (uint)(tail & 31));
+            bp = PutCode(ref st, bp, Unsafe.Add(ref cmd, (nuint)(uint)code), 5, (uint)(tail & 31));
             return PutCode(ref st, bp, Unsafe.Add(ref cmd, 64));
         }
         if (copyLen < 2120)
@@ -268,9 +268,9 @@ internal sealed partial class EncoderCore
             int tail = copyLen - 72;
             int nbits = Log2Floor((uint)tail);
             int code = nbits + 28;
-            Unsafe.Add(ref cmd, 128 + code)++;
+            Unsafe.Add(ref cmd, (nuint)(uint)(128 + code))++;
             Unsafe.Add(ref cmd, 128 + 64)++;
-            bp = PutCode(ref st, bp, Unsafe.Add(ref cmd, code), nbits, (uint)(tail - (1 << nbits)));
+            bp = PutCode(ref st, bp, Unsafe.Add(ref cmd, (nuint)(uint)code), nbits, (uint)(tail - (1 << nbits)));
             return PutCode(ref st, bp, Unsafe.Add(ref cmd, 64));
         }
         Unsafe.Add(ref cmd, 128 + 39)++;
@@ -287,8 +287,8 @@ internal sealed partial class EncoderCore
         int prefix = (d >> nbits) & 1;
         int offset = (2 + prefix) << nbits;
         int distcode = 2 * (nbits - 1) + prefix + 80;
-        Unsafe.Add(ref cmd, 128 + distcode)++;
-        return PutCode(ref st, bp, Unsafe.Add(ref cmd, distcode), nbits, (uint)(d - offset));
+        Unsafe.Add(ref cmd, (nuint)(uint)(128 + distcode))++;
+        return PutCode(ref st, bp, Unsafe.Add(ref cmd, (nuint)(uint)distcode), nbits, (uint)(d - offset));
     }
 
     /// <summary>Metablock header: not last, MNIBBLES and MLEN - 1, then the uncompressed flag.</summary>

@@ -130,21 +130,21 @@ internal sealed class BitWriter : IDisposable
     {
         int bytePos = (int)(bitPos >> 3);
         int bits = (int)(bitPos & 7);
-        ulong acc = Unsafe.Add(ref storage, bytePos);   // the partial byte; zero above the position by invariant
+        ulong acc = Unsafe.Add(ref storage, (nuint)(uint)bytePos);   // the partial byte; zero above the position by invariant
         for (int j = 0; j < count; j++)
         {
-            uint c = Unsafe.Add(ref codes, Unsafe.Add(ref input, start + j));
+            uint c = Unsafe.Add(ref codes, Unsafe.Add(ref input, (nuint)(uint)(start + j)));
             acc |= (ulong)(c & 0xFFFF) << bits;
             bits += (int)(c >> 16);
             if (bits >= 32)
             {
-                Store64(ref Unsafe.Add(ref storage, bytePos), acc);
+                Store64(ref Unsafe.Add(ref storage, (nuint)(uint)bytePos), acc);
                 bytePos += 4;
                 acc >>= 32;
                 bits -= 32;
             }
         }
-        Store64(ref Unsafe.Add(ref storage, bytePos), acc);
+        Store64(ref Unsafe.Add(ref storage, (nuint)(uint)bytePos), acc);
         return ((long)bytePos << 3) + bits;
     }
 
