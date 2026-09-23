@@ -255,7 +255,7 @@ internal static class MetaBlockBuilder
         return best;
     }
 
-    private static void SplitBlocks(Command[] cmds, int numCommands, byte[] buf, int pos, BlockSplit literalSplit, BlockSplit commandSplit, BlockSplit distSplit)
+    private static void SplitBlocks(Command[] cmds, int numCommands, byte[] buf, int pos, int iters, BlockSplit literalSplit, BlockSplit commandSplit, BlockSplit distSplit)
     {
         {
             int literalsCount = 0;
@@ -271,13 +271,13 @@ internal static class MetaBlockBuilder
                 from += n + cmds[i].CopyLen;
             }
             BlockSplitter.SplitByteVector(literals, literalsCount, Constants.NumLiteralSymbols, BlockSplitter.SymbolsPerLiteralHistogram,
-                BlockSplitter.MaxLiteralHistograms, BlockSplitter.LiteralStrideLength, BlockSplitter.LiteralBlockSwitchCost, literalSplit);
+                BlockSplitter.MaxLiteralHistograms, BlockSplitter.LiteralStrideLength, BlockSplitter.LiteralBlockSwitchCost, iters, literalSplit);
         }
         {
             var codes = new ushort[numCommands];
             for (int i = 0; i < numCommands; ++i) codes[i] = cmds[i].CmdPrefix;
             BlockSplitter.SplitByteVector(codes, numCommands, Constants.NumCommandSymbols, BlockSplitter.SymbolsPerCommandHistogram,
-                BlockSplitter.MaxCommandHistograms, BlockSplitter.CommandStrideLength, BlockSplitter.CommandBlockSwitchCost, commandSplit);
+                BlockSplitter.MaxCommandHistograms, BlockSplitter.CommandStrideLength, BlockSplitter.CommandBlockSwitchCost, iters, commandSplit);
         }
         {
             var prefixes = new ushort[numCommands];
@@ -288,7 +288,7 @@ internal static class MetaBlockBuilder
                 if (cmd.CopyLen != 0 && cmd.CmdPrefix >= 128) prefixes[j++] = (ushort)(cmd.DistPrefix & 0x3FF);
             }
             BlockSplitter.SplitByteVector(prefixes, j, 544, BlockSplitter.SymbolsPerDistanceHistogram,
-                BlockSplitter.MaxCommandHistograms, BlockSplitter.DistanceStrideLength, BlockSplitter.DistanceBlockSwitchCost, distSplit);
+                BlockSplitter.MaxCommandHistograms, BlockSplitter.DistanceStrideLength, BlockSplitter.DistanceBlockSwitchCost, iters, distSplit);
         }
     }
 
@@ -361,10 +361,12 @@ internal static class MetaBlockBuilder
     /// Splits the commands and literals into blocks, builds context histograms, clusters them and fills
     /// <paramref name="mb"/>. The commands' distance prefixes must already match <paramref name="dist"/>.
     /// </summary>
-    public static void Build(byte[] buf, int pos, byte prevByte, byte prevByte2, Command[] cmds, int numCommands, int contextMode, bool contextModeling, in DistanceParams dist, MetaBlockSplit mb)
+    // splitIters: refinement passes of the block splitter; the reference runs 10 at quality 11 and 3 below.
+    public static void Build(byte[] buf, int pos, byte prevByte, byte prevByte2, Command[] cmds, int numCommands, int contextMode, bool contextModeling,
+        in DistanceParams dist, int splitIters, MetaBlockSplit mb)
     {
         mb.Reset();
-        SplitBlocks(cmds, numCommands, buf, pos, mb.LiteralSplit, mb.CommandSplit, mb.DistanceSplit);
+        SplitBlocks(cmds, numCommands, buf, pos, splitIters, mb.LiteralSplit, mb.CommandSplit, mb.DistanceSplit);
 
         int numLiteralTypes = mb.LiteralSplit.NumTypes;
         int literalHistogramsSize = contextModeling ? numLiteralTypes << Constants.LiteralContextBits : numLiteralTypes;

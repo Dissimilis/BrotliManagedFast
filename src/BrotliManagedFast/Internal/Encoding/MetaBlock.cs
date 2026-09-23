@@ -834,7 +834,7 @@ internal static class BlockSplitter
 
     /// <summary>Splits <paramref name="data"/>[0..length) into blocks of similar statistics.</summary>
     public static void SplitByteVector(ushort[] data, int length, int alphabetSize, int symbolsPerHistogram, int maxHistograms,
-        int samplingStrideLength, double blockSwitchCost, BlockSplit split)
+        int samplingStrideLength, double blockSwitchCost, int iters, BlockSplit split)
     {
         int numHistograms = length / symbolsPerHistogram + 1;
         if (numHistograms > maxHistograms) numHistograms = maxHistograms;
@@ -864,7 +864,6 @@ internal static class BlockSplitter
             var cost = new double[numHistograms];
             var switchSignal = new byte[length * bitmaplen];
             var newId = new ushort[numHistograms];
-            const int iters = 10;   // quality 11
             // The loop is a fixed-point iteration: an assignment equal to the previous one rebuilds equal
             // histograms, and FindBlocks is deterministic, so every remaining pass would reproduce the same
             // assignment. Stopping there is bit-identical, and the comparison is exact rather than a proxy

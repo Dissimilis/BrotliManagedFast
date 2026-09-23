@@ -2006,7 +2006,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         byte prev2 = start >= 2 ? _buf[startIdx - 2] : (byte)0;
         // A concatenable fragment cannot know the bytes before it: no literal context modeling.
         bool contextModeling = !_concatenable;
-        MetaBlockBuilder.Build(_buf, startIdx, prev1, prev2, _commands, _numCommands, contextMode, contextModeling, dist, _mb!);
+        MetaBlockBuilder.Build(_buf, startIdx, prev1, prev2, _commands, _numCommands, contextMode, contextModeling, dist, _quality >= 11 ? 10 : 3, _mb!);
         MetaBlockBuilder.OptimizeHistograms(dist.AlphabetSizeLimit, _mb!);
 
         StoreCompressedMetaBlockHeader(isLast, length);
