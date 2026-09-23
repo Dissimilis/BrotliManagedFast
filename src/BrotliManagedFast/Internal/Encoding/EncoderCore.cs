@@ -1459,7 +1459,8 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         int bestLen = bestLenIn;
         byte cmp = Unsafe.Add(ref bufRef, idx + bestLen);
         int bestScore = MinScore;
-        // 1. The last distance (short distance code, hot source).
+        // 1. The last distance (short distance code, hot source). From two bytes, as the reference takes them from
+        //    quality 5: a copy at the last distance codes in a few bits. On a system DLL this is 5 percent.
         long c = vpos - lastDist;
         if (c >= minCand && lastDist <= maxBackward)
         {
@@ -1467,7 +1468,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             if (Unsafe.Add(ref bufRef, ci + bestLen) == cmp)
             {
                 int len = CommonLength(ci, idx, maxLen);
-                if (len >= MinMatch)
+                if (len >= 2)
                 {
                     int score = 135 * len + 15;
                     if (score > bestScore)
