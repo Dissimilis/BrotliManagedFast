@@ -1769,7 +1769,10 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         // fast parse it costs several times what the whole metablock build does.
         DistanceParams dist = DistanceParams.Create(0, 0, _largeWindow);
         int startIdx = Index(start);
-        int contextMode = MetaBlockBuilder.ChooseContextMode(_buf, startIdx, length);
+        // Always the UTF-8 contexts, as in the reference below quality 10: the static context maps are built on
+        // them, and without one the mode is irrelevant, while checking the data for UTF-8 cost up to a sixth of
+        // the encode at quality 7.
+        const int contextMode = 2;   // CONTEXT_UTF8
         byte prev1 = start >= 1 ? _buf[startIdx - 1] : (byte)0;
         byte prev2 = start >= 2 ? _buf[startIdx - 2] : (byte)0;
         // A concatenable fragment cannot know the bytes before it, so it cannot model literal contexts.
