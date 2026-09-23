@@ -119,4 +119,59 @@ public class BucketParserTests
             Assert.True(data.AsSpan().SequenceEqual(EncoderRoundtripTests.NativeDecompress(compressed, data.Length)), $"q{quality}");
         }
     }
+
+    private static byte[] RandomBytes(int length, int seed)
+    {
+        var data = new byte[length];
+        new Random(seed).NextBytes(data);
+        return data;
+    }
+
+    [Theory]
+    [InlineData(5)]
+    [InlineData(7)]
+    [InlineData(9)]
+    public void PrefixDictionaryIsFoundWithEitherKeyLength(int quality)
+    {
+        // Text makes the hasher key on five bytes and binary data on four, and the prefix dictionary is indexed
+        // with whichever the first metablock chose: an input that repeats the dictionary must come out tiny.
+        foreach (byte[] prefix in new[] { Prose(20_000, 5), RandomBytes(20_000, 5) })
+        {
+            var options = new BrotliCompressionOptions { Quality = quality, Dictionary = BrotliDictionary.Create(prefix) };
+            byte[] compressed = BrotliEncoder.Compress(prefix, options);
+            Assert.True(compressed.Length < 200, $"{compressed.Length} bytes");
+            byte[] decoded = BrotliDecoder.Decompress(compressed, new BrotliDecompressionOptions { Dictionary = BrotliDictionary.Create(prefix) });
+            Assert.True(prefix.AsSpan().SequenceEqual(decoded));
+        }
+    }
+
+    [Fact]
+    public void ShortTextRoundTrips()
+    {
+        // A five-byte key leaves the last four bytes of a block unkeyed.
+        for (int quality = 5; quality <= 9; quality++)
+        {
+            for (int n = 1; n <= 40; n++)
+            {
+                byte[] data = Prose(n, n);
+                byte[] compressed = BrotliEncoder.Compress(data, new BrotliCompressionOptions { Quality = quality });
+                Assert.True(data.AsSpan().SequenceEqual(EncoderRoundtripTests.NativeDecompress(compressed, n)), $"q{quality} n={n}");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(5)]
+    [InlineData(8)]
+    public void KeyLengthStaysWhenTheDataChangesKind(int quality)
+    {
+        // The key length is chosen once, from the first metablock; what follows may be the other kind of data.
+        byte[] text = Prose(200_000, 8);
+        byte[] binary = RandomBytes(150_000, 8);
+        foreach (byte[] data in new[] { text.Concat(binary).Concat(text).ToArray(), binary.Concat(text).Concat(binary).ToArray() })
+        {
+            byte[] compressed = BrotliEncoder.Compress(data, new BrotliCompressionOptions { Quality = quality, WindowLog = 18 });
+            Assert.True(data.AsSpan().SequenceEqual(EncoderRoundtripTests.NativeDecompress(compressed, data.Length)));
+        }
+    }
 }

@@ -724,7 +724,10 @@ internal sealed class ZopfliParser
     }
 
     /// <summary>True when at least 75 percent of the bytes are well-formed UTF-8 (the reference's kMinUTF8Ratio).</summary>
-    public static bool IsMostlyUtf8(byte[] data, int pos, int length)
+    public static bool IsMostlyUtf8(byte[] data, int pos, int length) => Utf8Bytes(data, pos, length) > 0.75 * length;
+
+    /// <summary>Bytes of [pos, pos + length) that parse as UTF-8 characters other than NUL.</summary>
+    public static long Utf8Bytes(byte[] data, int pos, int length)
     {
         long sizeUtf8 = 0;
         int i = 0;
@@ -734,7 +737,7 @@ internal sealed class ZopfliParser
             i += bytesRead;
             if (symbol < 0x110000) sizeUtf8 += bytesRead;
         }
-        return sizeUtf8 > 0.75 * length;
+        return sizeUtf8;
     }
 
     private static int ParseAsUtf8(byte[] input, int p, int size, out int symbol)

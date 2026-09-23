@@ -88,6 +88,22 @@ internal struct GreedyProbeLast : IGreedyMode
     public bool ProbeLast => true;
 }
 
+/// <summary>Whether the bucket hasher keys on five bytes rather than four, as a type argument.</summary>
+internal interface IBucketHash
+{
+    bool FiveBytes { get; }
+}
+
+internal struct BucketHash4 : IBucketHash
+{
+    public bool FiveBytes => false;
+}
+
+internal struct BucketHash5 : IBucketHash
+{
+    public bool FiveBytes => true;
+}
+
 /// <summary>Keys the quick parser probes per search, as a type argument so the count is a JIT constant.</summary>
 internal interface IQuickSweep
 {
@@ -180,6 +196,9 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     private int[] _dictHead;
     private int[] _dictBuckets;
     private ushort[] _dictBucketNum;
+    // Bucket hasher key length, chosen from the first metablock (ChooseBucketHash).
+    private bool _bucketHashChosen;
+    private bool _bucketHashFive;
 
     private readonly int[] _distCache = { 4, 11, 15, 16 };
     /// <summary>
@@ -387,20 +406,9 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 // distances above what the alphabet can express have no symbol. A longer dictionary keeps working,
                 // its unreachable head simply never matches, which is what the reference does by keeping only the
                 // last window's worth.
-                long firstIndexable = -Math.Min(_dictLength, Math.Max(0, _maxCodableDistance - _maxBackward));
-                if (_q.UseBuckets)
-                {
-                    _dictBuckets = new int[_buckets.Length];
-                    _dictBucketNum = new ushort[1 << _q.BucketBits];
-                    for (long p = firstIndexable; p <= -MinMatch; p++)
-                    {
-                        int h = (int)(Hash4(_buf, Index(p)) >> _hashShift);
-                        ushort n = _dictBucketNum[h];
-                        _dictBuckets[(h << _slotBits) + (n & _slotMask)] = (int)p;
-                        _dictBucketNum[h] = (ushort)(n + 1);
-                    }
-                }
-                else
+                long firstIndexable = FirstIndexableDictionaryPosition();
+                // The bucket hasher's tables wait for its key length, which the first metablock decides.
+                if (!_q.UseBuckets)
                 {
                     _dictHead = new int[1 << _hashBits];
                     for (int k = 0; k < _dictHead.Length; k++) _dictHead[k] = int.MinValue;
@@ -419,6 +427,68 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             Dispose();
             throw;
         }
+    }
+
+    private long FirstIndexableDictionaryPosition() => -Math.Min(_dictLength, Math.Max(0, _maxCodableDistance - _maxBackward));
+
+    /// <summary>
+    /// Picks the bucket hasher's key length from the first metablock, then indexes the prefix dictionary with it.
+    /// Five bytes for text, where four-byte keys such as " the" fill the buckets with short matches and push the
+    /// longer ones out; four for binary data, whose short matches a five-byte key misses. On seven files five bytes
+    /// made text 0.3 to 2.5 percent smaller at quality 5 and binary data 0.5 to 0.8 percent larger.
+    /// </summary>
+    private void ChooseBucketHash(long start, int length)
+    {
+        _bucketHashChosen = true;
+        _bucketHashFive = LooksLikeText(_buf, Index(start), length);
+        if (_dictLength < MinMatch) return;
+        _dictBuckets = new int[_buckets.Length];
+        _dictBucketNum = new ushort[1 << _q.BucketBits];
+        // Only positions whose whole key lies inside the dictionary.
+        int keyLength = _bucketHashFive ? 5 : MinMatch;
+        for (long p = FirstIndexableDictionaryPosition(); p <= -keyLength; p++)
+        {
+            int h = _bucketHashFive ? BucketHash<BucketHash5>(Index(p)) : BucketHash<BucketHash4>(Index(p));
+            ushort n = _dictBucketNum[h];
+            _dictBuckets[(h << _slotBits) + (n & _slotMask)] = (int)p;
+            _dictBucketNum[h] = (ushort)(n + 1);
+        }
+    }
+
+    /// <summary>
+    /// Whether mostly UTF-8, judged on up to eight 512-byte slices spread over the range. Plain ASCII settles it
+    /// without parsing: those bytes alone are more UTF-8 than the threshold asks for.
+    /// </summary>
+    private static bool LooksLikeText(byte[] buf, int start, int length)
+    {
+        const int Slice = 512;
+        int slices = length <= 8 * Slice ? 1 : 8;
+        int sliceLength = slices == 1 ? length : Slice;
+        int stride = slices == 1 ? 0 : (length - Slice) / 7;
+        double threshold = 0.75 * slices * sliceLength;
+        long ascii = 0;
+        for (int k = 0; k < slices; k++) ascii += AsciiBytes(buf, start + k * stride, sliceLength);
+        if (ascii > threshold) return true;
+        long utf8 = 0;
+        for (int k = 0; k < slices; k++) utf8 += ZopfliParser.Utf8Bytes(buf, start + k * stride, sliceLength);
+        return utf8 > threshold;
+    }
+
+    /// <summary>Bytes from 1 to 127 in the range, eight at a time.</summary>
+    private static int AsciiBytes(byte[] buf, int start, int length)
+    {
+        ref byte p = ref Unsafe.Add(ref MemoryMarshal.GetReference(buf.AsSpan()), start);
+        int count = 0;
+        int i = 0;
+        for (; i + 8 <= length; i += 8)
+        {
+            ulong w = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref p, i));
+            // Bit 7 of each byte: set when the byte is below 128 and, adding 127 to its low bits, not zero.
+            ulong t = ((w & 0x7F7F7F7F7F7F7F7FUL) + 0x7F7F7F7F7F7F7F7FUL) & ~w & 0x8080808080808080UL;
+            count += (int)(((t >> 7) * 0x0101010101010101UL) >> 56);
+        }
+        for (; i < length; i++) count += (uint)(Unsafe.Add(ref p, i) - 1) < 0x7F ? 1 : 0;
+        return count;
     }
 
     public int WindowBits => _windowBits;
@@ -659,6 +729,18 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint Hash4(byte[] b, int i) => Read32(b, i) * 0x1E35A7BDu;
+
+    /// <summary>Bucket of the key at <paramref name="i"/>: four bytes, or five as in the reference's H6 (read as four and one, so nothing past the key is touched).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int BucketHash<THash>(int i) where THash : struct, IBucketHash
+    {
+        if (default(THash).FiveBytes)
+        {
+            ulong w = Read32(_buf, i) | ((ulong)Unsafe.Add(ref MemoryMarshal.GetReference(_buf.AsSpan()), i + 4) << 32);
+            return (int)(((w << 24) * GreedyHashMul) >> (64 - _q.BucketBits));
+        }
+        return (int)(Hash4(_buf, i) >> _hashShift);
+    }
 
     /// <summary>Hash of the low <see cref="GreedyHashBytes"/> bytes of <paramref name="w"/> into 64 - <paramref name="shift64"/> bits.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -974,7 +1056,8 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         return (int)(maxDistance - cand);
     }
 
-    private bool FindMatch(long vpos, int maxLen, out int bestLen, out int bestDist, out int bestScore, out int hash, out int lenCode)
+    private bool FindMatch<THash>(long vpos, int maxLen, out int bestLen, out int bestDist, out int bestScore, out int hash, out int lenCode)
+        where THash : struct, IBucketHash
     {
         lenCode = 0;
         bestLen = 0;
@@ -985,13 +1068,15 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         byte[] buf = _buf;
         int idx = Index(vpos);
         uint cur = Read32(buf, idx);
-        int h = (int)((cur * 0x1E35A7BDu) >> _hashShift);
-        hash = h;
+        // A five-byte key needs five bytes: with four left only the cached distances and the dictionary are tried.
+        bool keyed = !default(THash).FiveBytes || maxLen >= 5;
+        int h = keyed ? BucketHash<THash>(idx) : 0;
+        hash = keyed ? h : -1;
 #if NET7_0_OR_GREATER
         // The bucket line is touched only after the cached-distance probes below. At the deep
         // geometry the table is far larger than cache, so start the fetch now and let the probe
         // work overlap the miss.
-        if (_prefetchBuckets && System.Runtime.Intrinsics.X86.Sse.IsSupported)
+        if (_prefetchBuckets && keyed && System.Runtime.Intrinsics.X86.Sse.IsSupported)
         {
             unsafe
             {
@@ -1030,7 +1115,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 bestDist = backward;
             }
         }
-        int n = _bucketNum[h];
+        int n = keyed ? _bucketNum[h] : 0;
         int slots = Math.Min(n, 1 << _slotBits);
         ref int bucket = ref Unsafe.Add(ref MemoryMarshal.GetReference(_buckets.AsSpan()), h << _slotBits);
         ref byte bufRef = ref bufRef0;
@@ -1057,7 +1142,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 if (len >= _q.NiceLength) break;
             }
         }
-        if (_dictBuckets.Length != 0) ProbeDictionary(h, idx, cur, maxLen, vpos, ref bestLen, ref bestDist, ref bestScore);
+        if (_dictBuckets.Length != 0 && keyed) ProbeDictionary(h, idx, cur, maxLen, vpos, ref bestLen, ref bestDist, ref bestScore);
         if (bestScore == MinScore && _staticDictionary) SearchStaticDictionary(idx, cur, maxLen, vpos, ref bestLen, ref bestDist, ref bestScore, ref lenCode);
         return bestLen != 0;
     }
@@ -1298,8 +1383,9 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     }
 
     /// <summary>Parses [_streamPos, end) into commands with the bucket hasher and lazy matching.</summary>
-    private void FindCommands(long end)
+    private void FindCommands<THash>(long end) where THash : struct, IBucketHash
     {
+        int keyLength = default(THash).FiveBytes ? 5 : MinMatch;
         _numCommands = 0;
         long pos = _streamPos;
         long insertStart = pos;
@@ -1311,27 +1397,27 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         while (pos < end)
         {
             int maxLen = (int)Math.Min(end - pos, MaxCopyLength);
-            if (!FindMatch(pos, maxLen, out int len, out int dist, out int score, out int h, out int lenCode))
+            if (!FindMatch<THash>(pos, maxLen, out int len, out int dist, out int score, out int h, out int lenCode))
             {
                 if (h >= 0) InsertBucket(h, pos);
                 pos++;
                 if (pos > applyRandom)
                 {
                     int step = pos > applyRandom + 4 * spree ? 4 : 2;
-                    long jump = Math.Min(pos + 4 * step, end - MinMatch);
-                    for (; pos < jump; pos += step) InsertBucket((int)(Hash4(_buf, Index(pos)) >> _hashShift), pos);
+                    long jump = Math.Min(pos + 4 * step, end - keyLength);
+                    for (; pos < jump; pos += step) InsertBucket(BucketHash<THash>(Index(pos)), pos);
                 }
                 continue;
             }
-            InsertBucket(h, pos);
+            if (h >= 0) InsertBucket(h, pos);
             // The reference's lazy matching: up to four literals in a row while the next byte's match scores clearly
             // better, at any length (a length gate here cost 0.3 percent of output).
             for (int delayed = 0; lazy && delayed < 4 && pos + 1 + MinMatch <= end; delayed++)
             {
                 int maxLen2 = (int)Math.Min(end - pos - 1, MaxCopyLength);
-                if (!FindMatch(pos + 1, maxLen2, out int len2, out int dist2, out int score2, out int h2, out int lenCode2) || score2 < score + 175) break;
+                if (!FindMatch<THash>(pos + 1, maxLen2, out int len2, out int dist2, out int score2, out int h2, out int lenCode2) || score2 < score + 175) break;
                 // Emit the current byte as a literal and take the better match at pos + 1.
-                InsertBucket(h2, pos + 1);
+                if (h2 >= 0) InsertBucket(h2, pos + 1);
                 pos++;
                 len = len2;
                 dist = dist2;
@@ -1345,7 +1431,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             for (int k = 1; k < limit; k++)
             {
                 long p = pos + k;
-                if (p + MinMatch <= end) InsertBucket((int)(Hash4(_buf, Index(p)) >> _hashShift), p);
+                if (p + keyLength <= end) InsertBucket(BucketHash<THash>(Index(p)), p);
             }
             pos += len;
             insertStart = pos;
@@ -1738,7 +1824,12 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         Array.Clear(_litHisto4, 0, 4 * Constants.NumLiteralSymbols);
         Array.Clear(_cmdHisto, 0, Constants.NumCommandSymbols);
         Array.Clear(_distHisto, 0, Constants.DistanceAlphabetSize(0, 0, Constants.LargeMaxDistanceBits));
-        if (_q.UseBuckets) FindCommands(end);
+        if (_q.UseBuckets)
+        {
+            if (!_bucketHashChosen) ChooseBucketHash(start, length);
+            if (_bucketHashFive) FindCommands<BucketHash5>(end);
+            else FindCommands<BucketHash4>(end);
+        }
         else if (_q.Quick)
         {
             if (_q.Sweep == 2) FindCommandsQuick<Sweep2>(end);
