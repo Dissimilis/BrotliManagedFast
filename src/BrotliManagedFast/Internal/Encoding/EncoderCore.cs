@@ -961,8 +961,10 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             // test below would read one past the last valid byte.
             if (bestLen >= maxLen) break;
             if (Unsafe.Add(ref bufRef0, pi + bestLen) != Unsafe.Add(ref bufRef0, idx + bestLen)) continue;
-            if (Read32(buf, pi) != cur) continue;
-            int clen = MinMatch + CommonLength(pi + MinMatch, idx + MinMatch, maxLen - MinMatch);
+            // Three bytes at any cached distance and two at the first two, as the reference takes them: they code in
+            // a few bits, and on this corpus they are worth 2 to 3 percent at every bucket quality.
+            int clen = CommonLength(pi, idx, maxLen);
+            if (clen < 3 && (clen != 2 || i >= 2)) continue;
             // No distance-bit penalty here, plus the reference's bonus, minus a penalty for the later slots.
             int cscore = 135 * clen + 15;
             if (i != 0) cscore -= 39 + ((0x1CA10 >> (i & 0xE)) & 0xE);

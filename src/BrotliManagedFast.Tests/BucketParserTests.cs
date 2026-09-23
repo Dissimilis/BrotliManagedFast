@@ -4,7 +4,7 @@ namespace BrotliManagedFast.Tests;
 
 /// <summary>
 /// Qualities 5 to 9 take static-dictionary words, whose distances start beyond the window and beyond any prefix
-/// dictionary.
+/// dictionary, and cached-distance copies of two and three bytes.
 /// </summary>
 public class BucketParserTests
 {
