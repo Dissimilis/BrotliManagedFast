@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Numerics;
 
 namespace BrotliManagedFast.Internal;
@@ -580,6 +582,35 @@ internal static class MetaBlockBuilder
             }
         }
 
+        /// <summary>The prefix codes as (depth &lt;&lt; 16) | bits, one entry per symbol per histogram.</summary>
+        public uint[] CombinedCodes()
+        {
+            var codes = new uint[Depths.Length];
+            for (int i = 0; i < codes.Length; i++) codes[i] = Depths[i] == 0 ? 0 : ((uint)Depths[i] << 16) | Bits[i];
+            return codes;
+        }
+
+        /// <summary>
+        /// Advances to the next block and returns its switch (type code, then length code and extra bits) as one bit
+        /// string of <paramref name="nBits"/> bits, at most 54; <paramref name="blockType"/> is the new block's type.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        public ulong NextBlockSwitch(out uint blockLen, out int blockType, out int nBits)
+        {
+            int blockIx = ++BlockIx;
+            blockLen = Split.Lengths[blockIx];
+            blockType = Split.Types[blockIx];
+            int typecode = TypeCalc.Next(blockType);
+            int lencode = BlockLengthPrefixCode(blockLen);
+            int nExtra = Constants.BlockLengthExtraBits[lencode];
+            uint extra = blockLen - (uint)Constants.BlockLengthOffset[lencode];
+            int typeDepth = TypeDepths[typecode];
+            int lenDepth = LengthDepths[lencode];
+            ulong v = TypeBits[typecode] | ((ulong)LengthBits[lencode] << typeDepth) | ((ulong)extra << (typeDepth + lenDepth));
+            nBits = typeDepth + lenDepth + nExtra;
+            return v;
+        }
+
         public void StoreSymbol(int symbol, BitWriter w)
         {
             if (BlockLen == 0)
@@ -731,40 +762,155 @@ internal static class MetaBlockBuilder
         commandEnc.BuildAndStoreEntropyCodes(mb.CommandHistograms, mb.CommandHistogramsSize, Constants.NumCommandSymbols, w);
         distanceEnc.BuildAndStoreEntropyCodes(mb.DistanceHistograms, mb.DistanceHistogramsSize, dist.AlphabetSizeMax, w);
 
-        ReadOnlySpan<byte> lut = ContextLookup.Table.Slice(contextMode << 9, 512);
+        // The data. Codes as (depth << 16) | bits, each encoder's block state in locals, and the bits gathered in a
+        // register and stored eight bytes at a time, so no write reads back what the previous one stored.
+        uint[] litCodesArr = literalEnc.CombinedCodes();
+        uint[] cmdCodesArr = commandEnc.CombinedCodes();
+        uint[] distCodesArr = distanceEnc.CombinedCodes();
+        int numLiterals = 0;
+        for (int i = 0; i < numCommands; ++i) numLiterals += commands[i].InsertLength;
+        int numBlocks = mb.LiteralSplit.NumBlocks + mb.CommandSplit.NumBlocks + mb.DistanceSplit.NumBlocks;
+        // Per command at most 15 + 48 bits of command and extras and 15 + 30 of distance; per literal 15; per block
+        // switch 54.
+        w.Reserve(numCommands * 14 + numLiterals * 2 + numBlocks * 7 + 64);
+        ref byte storage = ref MemoryMarshal.GetReference(w.Storage.AsSpan());
+        ref uint litCodes = ref MemoryMarshal.GetReference(litCodesArr.AsSpan());
+        ref uint cmdCodes = ref MemoryMarshal.GetReference(cmdCodesArr.AsSpan());
+        ref uint distCodes = ref MemoryMarshal.GetReference(distCodesArr.AsSpan());
+        ref uint litCtxMap = ref MemoryMarshal.GetReference(mb.LiteralContextMap.AsSpan());
+        ref uint distCtxMap = ref MemoryMarshal.GetReference(mb.DistanceContextMap.AsSpan());
+        ref byte lut = ref Unsafe.Add(ref MemoryMarshal.GetReference(ContextLookup.Table), contextMode << 9);
+        ref byte data = ref MemoryMarshal.GetReference(buf.AsSpan());
+        int distHistogramLength = distanceEnc.HistogramLength;
+        uint litBlockLen = literalEnc.BlockLen, cmdBlockLen = commandEnc.BlockLen, distBlockLen = distanceEnc.BlockLen;
+        int litEntropyIx = 0, cmdEntropyIx = 0, distEntropyIx = 0;
+
+        long bitPos0 = w.BitPosition;
+        int bytePos = (int)(bitPos0 >> 3);
+        int accBits = (int)(bitPos0 & 7);
+        ulong acc = Unsafe.Add(ref storage, bytePos);
         for (int i = 0; i < numCommands; ++i)
         {
             ref Command cmd = ref commands[i];
             int cmdCode = cmd.CmdPrefix;
-            commandEnc.StoreSymbol(cmdCode, w);
+            if (cmdBlockLen == 0)
+            {
+                ulong sw = commandEnc.NextBlockSwitch(out cmdBlockLen, out int type, out int n);
+                cmdEntropyIx = type * Constants.NumCommandSymbols;
+                acc |= sw << accBits;
+                accBits += n;
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                bytePos += accBits >> 3;
+                acc >>= accBits & ~7;
+                accBits &= 7;
+            }
+            --cmdBlockLen;
+            uint cc = Unsafe.Add(ref cmdCodes, cmdEntropyIx + cmdCode);
             ref readonly CommandLut.Entry lutEntry = ref CommandLut.Table[cmdCode];
             int copyLenCode = cmd.CopyLength == 0 ? 4 : cmd.CopyLenCode;
             ulong insExtra = (ulong)(cmd.InsertLength - lutEntry.InsertOffset);
             ulong copyExtra = (ulong)(copyLenCode - lutEntry.CopyOffset);
-            w.WriteBits(lutEntry.InsertExtraBits + lutEntry.CopyExtraBits, (copyExtra << lutEntry.InsertExtraBits) | insExtra);
+            int depth = (int)(cc >> 16);
+            int extraBits = lutEntry.InsertExtraBits + lutEntry.CopyExtraBits;
+            ulong extra = (copyExtra << lutEntry.InsertExtraBits) | insExtra;
+            // accBits is at most 7 here, so up to 56 bits fit in one write.
+            if (depth + extraBits <= 56)
+            {
+                acc |= ((extra << depth) | (cc & 0xFFFF)) << accBits;
+                accBits += depth + extraBits;
+            }
+            else
+            {
+                acc |= (ulong)(cc & 0xFFFF) << accBits;
+                accBits += depth;
+                Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                bytePos += accBits >> 3;
+                acc >>= accBits & ~7;
+                accBits &= 7;
+                acc |= extra << accBits;
+                accBits += extraBits;
+            }
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+            bytePos += accBits >> 3;
+            acc >>= accBits & ~7;
+            accBits &= 7;
             for (int j = cmd.InsertLength; j != 0; --j)
             {
-                int context = lut[prevByte] | lut[256 + prevByte2];
-                byte literal = buf[pos];
-                literalEnc.StoreSymbolWithContext(literal, context, mb.LiteralContextMap, Constants.LiteralContextBits, w);
+                if (litBlockLen == 0)
+                {
+                    ulong sw = literalEnc.NextBlockSwitch(out litBlockLen, out int type, out int n);
+                    litEntropyIx = type << Constants.LiteralContextBits;
+                    // Up to 31 bits may be pending: store them first so the switch fits.
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                    bytePos += accBits >> 3;
+                    acc >>= accBits & ~7;
+                    accBits &= 7;
+                    acc |= sw << accBits;
+                    accBits += n;
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                    bytePos += accBits >> 3;
+                    acc >>= accBits & ~7;
+                    accBits &= 7;
+                }
+                --litBlockLen;
+                int context = Unsafe.Add(ref lut, prevByte) | Unsafe.Add(ref lut, 256 + prevByte2);
+                byte literal = Unsafe.Add(ref data, pos);
+                int histoIx = (int)Unsafe.Add(ref litCtxMap, litEntropyIx + context);
+                uint lc = Unsafe.Add(ref litCodes, (histoIx << 8) + literal);
+                acc |= (ulong)(lc & 0xFFFF) << accBits;
+                accBits += (int)(lc >> 16);
+                if (accBits >= 32)
+                {
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                    bytePos += 4;
+                    acc >>= 32;
+                    accBits -= 32;
+                }
                 prevByte2 = prevByte;
                 prevByte = literal;
                 ++pos;
             }
-            pos += cmd.CopyLen;
-            if (cmd.CopyLen != 0)
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+            bytePos += accBits >> 3;
+            acc >>= accBits & ~7;
+            accBits &= 7;
+            int copyLen = cmd.CopyLen;
+            pos += copyLen;
+            if (copyLen != 0)
             {
-                prevByte2 = buf[pos - 2];
-                prevByte = buf[pos - 1];
-                if (cmd.CmdPrefix >= 128)
+                prevByte2 = Unsafe.Add(ref data, pos - 2);
+                prevByte = Unsafe.Add(ref data, pos - 1);
+                if (cmdCode >= 128)
                 {
+                    if (distBlockLen == 0)
+                    {
+                        ulong sw = distanceEnc.NextBlockSwitch(out distBlockLen, out int type, out int n);
+                        distEntropyIx = type << Constants.DistanceContextBits;
+                        acc |= sw << accBits;
+                        accBits += n;
+                        Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                        bytePos += accBits >> 3;
+                        acc >>= accBits & ~7;
+                        accBits &= 7;
+                    }
+                    --distBlockLen;
                     int distCode = cmd.DistPrefix & 0x3FF;
                     int distNumExtra = cmd.DistPrefix >> 10;
                     int context = CommandDistanceContext(cmd.CmdPrefix);
-                    distanceEnc.StoreSymbolWithContext(distCode, context, mb.DistanceContextMap, Constants.DistanceContextBits, w);
-                    w.WriteBits(distNumExtra, cmd.DistExtra);
+                    int histoIx = (int)Unsafe.Add(ref distCtxMap, distEntropyIx + context);
+                    uint dc = Unsafe.Add(ref distCodes, histoIx * distHistogramLength + distCode);
+                    int ddepth = (int)(dc >> 16);
+                    // At most 15 + 30 bits, on at most 7 pending.
+                    acc |= (((ulong)cmd.DistExtra << ddepth) | (dc & 0xFFFF)) << accBits;
+                    accBits += ddepth + distNumExtra;
+                    Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+                    bytePos += accBits >> 3;
+                    acc >>= accBits & ~7;
+                    accBits &= 7;
                 }
             }
         }
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref storage, bytePos), acc);
+        w.SetBitPosition(((long)bytePos << 3) + accBits);
     }
 }
