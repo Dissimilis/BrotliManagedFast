@@ -54,7 +54,7 @@ internal readonly struct QualityParams
     {
         0 => new QualityParams(15, 1, false, 16, 16, 2),
         1 => new QualityParams(16, 2, false, 24, 18, 1),
-        2 => new QualityParams(17, 4, false, 32, 16, 1),
+        2 => new QualityParams(18, 4, false, 32, 16, 1),
         3 => new QualityParams(17, 8, true, 48, 16, 1, sweep: 2),
         4 => new QualityParams(18, 16, true, 64, 16, 1, sweep: 4),
         5 => new QualityParams(17, 32, true, 96, 16, 1, 16, 4),
@@ -145,6 +145,8 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     private const ulong GreedyHashMul = 0x1FE35A7BD3579BD3UL; // reference kHashMul64
     /// <summary>Positions inserted per match in the greedy parser; 16 keeps the ratio, 3 (the reference's scheme) loses 0.5-0.9 points with a 4-byte hash.</summary>
     private const int InsertLimit = 8;
+    /// <summary>Quality 2 has time to spare against native: twice the positions per match (and a 2^18 table).</summary>
+    private const int InsertLimitQuality2 = 16;
     private const int MaxCopyLength = (1 << 24) + 2117; // largest copy length code range (see RFC 7932 5)
 
     private readonly BrotliCompressionOptions _options;
@@ -808,7 +810,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                     skip = 32;
                     // Insert the first positions of the match (bounded): the next iteration probes pos + len
                     // directly, so a continuing repeat costs one lookup.
-                    int limit = Math.Min(len, InsertLimit);
+                    int limit = Math.Min(len, default(TMode).ProbeLast ? InsertLimitQuality2 : InsertLimit);
                     int k = 1;
                     int fastLimit = Math.Min(limit, interiorEnd - idx + 1);   // idx + k <= interiorEnd
                     for (; k < fastLimit; k++)
