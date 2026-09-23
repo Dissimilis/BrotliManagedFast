@@ -90,8 +90,8 @@ internal sealed class BinaryTreeHasher
         ref byte pa = ref MemoryMarshal.GetReference(data.AsSpan());
         while (limit >= 8)
         {
-            ulong x = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref pa, a + matched));
-            ulong y = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref pa, b + matched));
+            ulong x = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref pa, (nuint)(uint)(a + matched)));
+            ulong y = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref pa, (nuint)(uint)(b + matched)));
             if (x != y)
             {
                 ulong diff = x ^ y;
@@ -107,7 +107,7 @@ internal sealed class BinaryTreeHasher
             matched += 8;
             limit -= 8;
         }
-        while (limit > 0 && Unsafe.Add(ref pa, a + matched) == Unsafe.Add(ref pa, b + matched))
+        while (limit > 0 && Unsafe.Add(ref pa, (nuint)(uint)(a + matched)) == Unsafe.Add(ref pa, (nuint)(uint)(b + matched)))
         {
             matched++;
             limit--;
@@ -147,8 +147,8 @@ internal sealed class BinaryTreeHasher
             {
                 if (shouldReroot)
                 {
-                    Unsafe.Add(ref forest, nodeLeft) = Invalid;
-                    Unsafe.Add(ref forest, nodeRight) = Invalid;
+                    Unsafe.Add(ref forest, (nuint)(uint)nodeLeft) = Invalid;
+                    Unsafe.Add(ref forest, (nuint)(uint)nodeRight) = Invalid;
                 }
                 break;
             }
@@ -167,24 +167,24 @@ internal sealed class BinaryTreeHasher
             {
                 if (shouldReroot)
                 {
-                    Unsafe.Add(ref forest, nodeLeft) = Unsafe.Add(ref forest, 2 * (int)(prev & _windowMask));
-                    Unsafe.Add(ref forest, nodeRight) = Unsafe.Add(ref forest, 2 * (int)(prev & _windowMask) + 1);
+                    Unsafe.Add(ref forest, (nuint)(uint)nodeLeft) = Unsafe.Add(ref forest, (nuint)(uint)(2 * (int)(prev & _windowMask)));
+                    Unsafe.Add(ref forest, (nuint)(uint)nodeRight) = Unsafe.Add(ref forest, (nuint)(uint)(2 * (int)(prev & _windowMask) + 1));
                 }
                 break;
             }
-            if (Unsafe.Add(ref dataRef, curIdx + len) > Unsafe.Add(ref dataRef, prevIdx + len))
+            if (Unsafe.Add(ref dataRef, (nuint)(uint)(curIdx + len)) > Unsafe.Add(ref dataRef, (nuint)(uint)(prevIdx + len)))
             {
                 bestLenLeft = len;
-                if (shouldReroot) Unsafe.Add(ref forest, nodeLeft) = prev;
+                if (shouldReroot) Unsafe.Add(ref forest, (nuint)(uint)nodeLeft) = prev;
                 nodeLeft = 2 * (int)(prev & _windowMask) + 1;
-                prev = Unsafe.Add(ref forest, nodeLeft);
+                prev = Unsafe.Add(ref forest, (nuint)(uint)nodeLeft);
             }
             else
             {
                 bestLenRight = len;
-                if (shouldReroot) Unsafe.Add(ref forest, nodeRight) = prev;
+                if (shouldReroot) Unsafe.Add(ref forest, (nuint)(uint)nodeRight) = prev;
                 nodeRight = 2 * (int)(prev & _windowMask);
-                prev = Unsafe.Add(ref forest, nodeRight);
+                prev = Unsafe.Add(ref forest, (nuint)(uint)nodeRight);
             }
         }
         return added;
@@ -206,11 +206,11 @@ internal sealed class BinaryTreeHasher
         // Near positions are scanned directly (the tree only indexes 4-byte prefixes): two bytes of the
         // candidate are compared with one load.
         ref byte dataRef = ref MemoryMarshal.GetReference(data.AsSpan());
-        ushort curPair = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref dataRef, curIdx));
+        ushort curPair = Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref dataRef, (nuint)(uint)curIdx));
         for (long i = cur - 1; i > stop && bestLen <= 2; --i)
         {
             int prevIdx = (int)(i - bufBase);
-            if (Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref dataRef, prevIdx)) != curPair) continue;
+            if (Unsafe.ReadUnaligned<ushort>(ref Unsafe.Add(ref dataRef, (nuint)(uint)prevIdx)) != curPair) continue;
             int len = MatchLength(data, prevIdx, curIdx, maxLength);
             if (i < 0) len = Math.Min(len, (int)-i);
             if (len > bestLen)
@@ -302,7 +302,7 @@ internal sealed class ZopfliParser
         public float Cost;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int Cache(int i) => Unsafe.Add(ref Cache0, i);
+        public int Cache(int i) => Unsafe.Add(ref Cache0, (nuint)(uint)i);
     }
 
     /// <summary>The eight command start positions with the smallest cost difference.</summary>
@@ -330,12 +330,12 @@ internal sealed class ZopfliParser
             float costDiff = item.CostDiff;
             for (int i = 1; i < len; ++i)
             {
-                ref PosData next = ref Unsafe.Add(ref q, (offset + 1) & 7);
+                ref PosData next = ref Unsafe.Add(ref q, (nuint)(uint)((offset + 1) & 7));
                 if (!(costDiff > next.CostDiff)) break;
-                Unsafe.Add(ref q, offset & 7) = next;
+                Unsafe.Add(ref q, (nuint)(uint)(offset & 7)) = next;
                 ++offset;
             }
-            Unsafe.Add(ref q, offset & 7) = item;
+            Unsafe.Add(ref q, (nuint)(uint)(offset & 7)) = item;
         }
     }
 
@@ -819,7 +819,7 @@ internal sealed class ZopfliParser
         int nextLenBucket = 4;
         int nextLenOffset = 10;
         ref Node nodes = ref MemoryMarshal.GetReference(_nodes.AsSpan());
-        while (pos + len <= numBytes && Unsafe.Add(ref nodes, pos + len).Cost <= minCost)
+        while (pos + len <= numBytes && Unsafe.Add(ref nodes, (nuint)(uint)(pos + len)).Cost <= minCost)
         {
             ++len;
             if (len == nextLenOffset)
@@ -847,18 +847,18 @@ internal sealed class ZopfliParser
     {
         int idx = 0;
         ref Node nodes = ref MemoryMarshal.GetReference(_nodes.AsSpan());
-        uint p = Unsafe.Add(ref nodes, pos).U;
+        uint p = Unsafe.Add(ref nodes, (nuint)(uint)pos).U;
         ref int cache = ref pd.Cache0;
         while (idx < 4 && p > 0)
         {
-            ref Node n = ref Unsafe.Add(ref nodes, (int)p);
-            Unsafe.Add(ref cache, idx++) = (int)n.Distance;
-            p = Unsafe.Add(ref nodes, (int)(p - n.CopyLength - n.InsertLength)).U;
+            ref Node n = ref Unsafe.Add(ref nodes, (nuint)p);
+            Unsafe.Add(ref cache, (nuint)(uint)(idx++)) = (int)n.Distance;
+            p = Unsafe.Add(ref nodes, (nuint)(p - n.CopyLength - n.InsertLength)).U;
         }
-        if (idx < 4) { Unsafe.Add(ref cache, idx++) = c0; }
-        if (idx < 4) { Unsafe.Add(ref cache, idx++) = c1; }
-        if (idx < 4) { Unsafe.Add(ref cache, idx++) = c2; }
-        if (idx < 4) { Unsafe.Add(ref cache, idx) = c3; }
+        if (idx < 4) { Unsafe.Add(ref cache, (nuint)(uint)(idx++)) = c0; }
+        if (idx < 4) { Unsafe.Add(ref cache, (nuint)(uint)(idx++)) = c1; }
+        if (idx < 4) { Unsafe.Add(ref cache, (nuint)(uint)(idx++)) = c2; }
+        if (idx < 4) { Unsafe.Add(ref cache, (nuint)(uint)idx) = c3; }
     }
 
     private void EvaluateNode(long blockStart, int pos, long maxBackwardLimit, int c0, int c1, int c2, int c3, ref StartPosQueue queue)
@@ -888,7 +888,7 @@ internal sealed class ZopfliParser
         int maxLen = numBytes - pos;
         int result = 0;
         ref byte bufRef = ref MemoryMarshal.GetReference(buf.AsSpan());
-        ref byte cur = ref Unsafe.Add(ref bufRef, curIdx);
+        ref byte cur = ref Unsafe.Add(ref bufRef, (nuint)(uint)curIdx);
         float[] costDist = _costDist;
         EvaluateNode(blockStart, pos, maxBackwardLimit, c0, c1, c2, c3, ref queue);
         int minLen;
@@ -928,9 +928,9 @@ internal sealed class ZopfliParser
                 int n = records;
                 for (int r = 0; r < n; r++)
                 {
-                    int rj = Unsafe.Add(ref records, 1 + 3 * r);
-                    int from = Unsafe.Add(ref records, 2 + 3 * r);
-                    int to = Unsafe.Add(ref records, 3 + 3 * r);
+                    int rj = Unsafe.Add(ref records, (nuint)(uint)(1 + 3 * r));
+                    int from = Unsafe.Add(ref records, (nuint)(uint)(2 + 3 * r));
+                    int to = Unsafe.Add(ref records, (nuint)(uint)(3 + 3 * r));
                     long backward = (long)posdata.Cache(DistanceCacheIndex[rj]) + DistanceCacheOffset[rj];
                     result = UpdateShortCode(ref nodeAtPos, ref copyCode, rj == 0 ? baseCost : baseCost + costDist[rj],
                         ref (rj == 0 ? ref copyCostLastRow : ref copyCostRow), from, to, backward, (uint)(((rj + 1) << 27) | (pos - start)), result);
@@ -946,14 +946,14 @@ internal sealed class ZopfliParser
                     if (backward <= 0 || backward > maxDistance) continue;
                     long prevPos = curPos - backward;
                     int prevIdx = (int)(prevPos - bufBase);
-                    if (Unsafe.Add(ref cur, bestLen) != Unsafe.Add(ref bufRef, prevIdx + bestLen)) continue;
+                    if (Unsafe.Add(ref cur, (nuint)(uint)bestLen) != Unsafe.Add(ref bufRef, (nuint)(uint)(prevIdx + bestLen))) continue;
                     int len = BinaryTreeHasher.MatchLength(buf, prevIdx, curIdx, maxLen);
                     if (prevPos < 0) len = Math.Min(len, (int)-prevPos);   // prefix-dictionary bytes end at position 0
                     if (len > bestLen)
                     {
-                        Unsafe.Add(ref records, 1 + 3 * n) = j;
-                        Unsafe.Add(ref records, 2 + 3 * n) = bestLen + 1;
-                        Unsafe.Add(ref records, 3 + 3 * n) = len;
+                        Unsafe.Add(ref records, (nuint)(uint)(1 + 3 * n)) = j;
+                        Unsafe.Add(ref records, (nuint)(uint)(2 + 3 * n)) = bestLen + 1;
+                        Unsafe.Add(ref records, (nuint)(uint)(3 + 3 * n)) = len;
                         n++;
                         // The last distance's own symbol cost is in its table; any other short code pays its symbol here.
                         result = UpdateShortCode(ref nodeAtPos, ref copyCode, j == 0 ? baseCost : baseCost + costDist[j],
@@ -980,9 +980,9 @@ internal sealed class ZopfliParser
                     for (; len <= maxMatchLen; ++len)
                     {
                         int lenCode = isDictionaryMatch ? match.Code : len;
-                        int copycode = lenCode < 2118 ? Unsafe.Add(ref copyCode, lenCode) : 23;
-                        float cost = distCost + Unsafe.Add(ref copyCostRow, copycode);
-                        ref Node target = ref Unsafe.Add(ref nodeAtPos, len);
+                        int copycode = lenCode < 2118 ? Unsafe.Add(ref copyCode, (nuint)(uint)lenCode) : 23;
+                        float cost = distCost + Unsafe.Add(ref copyCostRow, (nuint)(uint)copycode);
+                        ref Node target = ref Unsafe.Add(ref nodeAtPos, (nuint)(uint)len);
                         if (cost < target.Cost)
                         {
                             target.Length = (uint)(len | ((len + 9 - lenCode) << 25));
@@ -1005,9 +1005,9 @@ internal sealed class ZopfliParser
     {
         for (int l = from; l <= to; ++l)
         {
-            int copycode = l < 2118 ? Unsafe.Add(ref copyCode, l) : 23;
-            float cost = distCost + Unsafe.Add(ref row, copycode);
-            ref Node target = ref Unsafe.Add(ref nodeAtPos, l);
+            int copycode = l < 2118 ? Unsafe.Add(ref copyCode, (nuint)(uint)l) : 23;
+            float cost = distCost + Unsafe.Add(ref row, (nuint)(uint)copycode);
+            ref Node target = ref Unsafe.Add(ref nodeAtPos, (nuint)(uint)l);
             if (cost < target.Cost)
             {
                 target.Length = (uint)(l | (9 << 25));
