@@ -41,15 +41,16 @@ internal readonly struct QualityParams
     /// <summary>Direct-mapped multi-probe table (the reference's H4), used at quality 4.</summary>
     public bool Quick => Sweep != 0;
 
-    // Qualities 0-2: single-probe greedy parser (6-byte hash). 4: H4-style direct-mapped table probed at four
-    // neighbouring keys (6-byte hash, 18 bits). 3 and 5-10: bucket hasher with 2^SlotBits recent positions per
-    // bucket (4-byte hash) and lazy matching. Bucket memory is 4 << (BucketBits + SlotBits) bytes.
+    // Qualities 0-2: single-probe greedy parser (6-byte hash). 3 and 4: H3/H4-style direct-mapped table probed at
+    // two or four neighbouring keys (6-byte hash, 17 or 18 bits) with lazy matching. 5-9: bucket hasher with
+    // 2^SlotBits recent positions per bucket (4-byte hash) and lazy matching. Bucket memory is
+    // 4 << (BucketBits + SlotBits) bytes.
     public static QualityParams For(int quality) => quality switch
     {
         0 => new QualityParams(15, 1, false, 16, 16, 2),
         1 => new QualityParams(16, 2, false, 24, 18, 1),
         2 => new QualityParams(17, 4, false, 32, 16, 1),
-        3 => new QualityParams(17, 8, false, 48, 16, 1, 16, 1),
+        3 => new QualityParams(17, 8, true, 48, 16, 1, sweep: 2),
         4 => new QualityParams(18, 16, true, 64, 16, 1, sweep: 4),
         5 => new QualityParams(17, 32, true, 96, 16, 1, 16, 3),
         6 => new QualityParams(18, 48, true, 128, 16, 1, 17, 3),
@@ -62,6 +63,22 @@ internal readonly struct QualityParams
         10 => new QualityParams(17, 0, false, 0, 22, 1, zopfli: true, zopfliLen: 150, zopfliCandidates: 1, zopfliPasses: 1),
         _ => new QualityParams(17, 0, false, 0, 22, 1, zopfli: true, zopfliLen: 325, zopfliCandidates: 5, zopfliPasses: 3),
     };
+}
+
+/// <summary>Keys the quick parser probes per search, as a type argument so the count is a JIT constant.</summary>
+internal interface IQuickSweep
+{
+    int Count { get; }
+}
+
+internal struct Sweep2 : IQuickSweep
+{
+    public int Count => 2;
+}
+
+internal struct Sweep4 : IQuickSweep
+{
+    public int Count => 4;
 }
 
 /// <summary>One insert-and-copy command produced by the match finder, with its prefix codes precomputed.</summary>
@@ -209,8 +226,8 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
             _quality = options.Quality;
             // Only the four cached distances, and only from quality 5. The reference also tries each one give or
             // take 1, 2 and 3 at the higher qualities, measured here as a further 100 bytes on the corpus and 692 on
-            // a JSON sample for about half as much encode time again. Quality 3 keeps two positions per bucket, so
-            // four extra probes nearly double its search for a gain it does not need.
+            // a JSON sample for about half as much encode time again. Qualities 3 and 4 run the quick parser, which
+            // probes the last distance only, as the reference's H3 and H4 do.
             _numDistCandidates = _q.UseBuckets && options.Quality >= 5 ? 4 : 0;
             // Prefetch the bucket line only where the table is far larger than cache and the walk
             // is long enough to hide the miss. Measured: quality 9 gains 3-18 percent, most of it
@@ -1189,7 +1206,7 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
     /// position of a match stored, and the reference scoring with its acceptance threshold. Every invariant
     /// lives in a local; the search is inlined.
     /// </summary>
-    private void FindCommandsQuick(long end)
+    private void FindCommandsQuick<TSweep>(long end) where TSweep : struct, IQuickSweep
     {
         _numCommands = 0;
         long pos = _streamPos;
@@ -1205,16 +1222,17 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
         bool haveDict = _dictHead.Length != 0;
         int lastDist = _distCache[0];
         long applyRandom = pos + 64;      // reference LiteralSpreeLengthForSparseSearch for quality < 9
+        int wiggle = (default(TSweep).Count - 1) << 3;
         while (pos + MinMatch <= end)
         {
             int maxLen = (int)(end - pos);   // blocks are far below MaxCopyLength
-            QuickSearch(ref bufRef, ref head, mask, shift64, minCand, maxBackward, bufBase, haveDict, lastDist, pos, maxLen, 0, endIdx, out int len, out int dist, out int score);
+            QuickSearch<TSweep>(ref bufRef, ref head, mask, shift64, minCand, maxBackward, bufBase, haveDict, lastDist, pos, maxLen, 0, endIdx, out int len, out int dist, out int score);
             if (score > MinScore)
             {
                 for (int delayed = 0; delayed < 4 && pos + 1 + MinMatch <= end; delayed++)
                 {
                     int maxLen2 = maxLen - 1;
-                    QuickSearch(ref bufRef, ref head, mask, shift64, minCand, maxBackward, bufBase, haveDict, lastDist, pos + 1, maxLen2, Math.Min(len - 1, maxLen2), endIdx, out int len2, out int dist2, out int score2);
+                    QuickSearch<TSweep>(ref bufRef, ref head, mask, shift64, minCand, maxBackward, bufBase, haveDict, lastDist, pos + 1, maxLen2, Math.Min(len - 1, maxLen2), endIdx, out int len2, out int dist2, out int score2);
                     if (score2 < score + 175) break;
                     // One literal now, the better match from the next byte.
                     pos++;
@@ -1234,7 +1252,7 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
                 for (long q = rangeStart; q < rangeEnd; q++)
                 {
                     int key = HashQuick(WordAt(ref bufRef, (int)(q - bufBase), endIdx), shift64);
-                    Unsafe.Add(ref head, (key + ((int)q & 24)) & mask) = (int)q;
+                    Unsafe.Add(ref head, (key + ((int)q & wiggle)) & mask) = (int)q;
                 }
                 pos += len;
                 insertStart = pos;
@@ -1251,7 +1269,7 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
                     for (; pos < jump; pos += step)
                     {
                         int key = HashQuick(WordAt(ref bufRef, (int)(pos - bufBase), endIdx), shift64);
-                        Unsafe.Add(ref head, (key + ((int)pos & 24)) & mask) = (int)pos;
+                        Unsafe.Add(ref head, (key + ((int)pos & wiggle)) & mask) = (int)pos;
                     }
                 }
             }
@@ -1267,8 +1285,8 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
     /// are considered. Stores the position afterwards (reference FindLongestMatch order).
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private void QuickSearch(ref byte bufRef, ref int head, int mask, int shift64, long minCand, long maxBackward, long bufBase, bool haveDict, int lastDist,
-        long vpos, int maxLen, int bestLenIn, int endIdx, out int outLen, out int outDist, out int outScore)
+    private void QuickSearch<TSweep>(ref byte bufRef, ref int head, int mask, int shift64, long minCand, long maxBackward, long bufBase, bool haveDict, int lastDist,
+        long vpos, int maxLen, int bestLenIn, int endIdx, out int outLen, out int outDist, out int outScore) where TSweep : struct, IQuickSweep
     {
         outLen = 0;
         outDist = 0;
@@ -1276,7 +1294,7 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
         int idx = (int)(vpos - bufBase);
         ulong w = WordAt(ref bufRef, idx, endIdx);
         int key = HashQuick(w, shift64);
-        int storeSlot = (key + ((int)vpos & 24)) & mask;
+        int storeSlot = (key + ((int)vpos & ((default(TSweep).Count - 1) << 3))) & mask;
         if (bestLenIn >= maxLen)
         {
             Unsafe.Add(ref head, storeSlot) = (int)vpos;
@@ -1308,8 +1326,8 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
                 }
             }
         }
-        // 2. The four neighbouring keys.
-        for (int i = 0; i < 4; i++)
+        // 2. The neighbouring keys (four at quality 4, two at quality 3).
+        for (int i = 0; i < default(TSweep).Count; i++)
         {
             int cand = Unsafe.Add(ref head, (key + (i << 3)) & mask);
             if (cand == int.MinValue) continue;
@@ -1553,7 +1571,11 @@ internal sealed class EncoderCore : IDisposable, IZopfliSink
         Array.Clear(_cmdHisto, 0, Constants.NumCommandSymbols);
         Array.Clear(_distHisto, 0, Constants.DistanceAlphabetSize(0, 0, Constants.LargeMaxDistanceBits));
         if (_q.UseBuckets) FindCommands(end);
-        else if (_q.Quick) FindCommandsQuick(end);
+        else if (_q.Quick)
+        {
+            if (_q.Sweep == 2) FindCommandsQuick<Sweep2>(end);
+            else FindCommandsQuick<Sweep4>(end);
+        }
         else FindCommandsGreedy(end);
         if (_mb != null)
         {
