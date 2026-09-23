@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 #if !NETSTANDARD2_0
@@ -136,8 +137,16 @@ internal sealed partial class EncoderCore
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static bool OnePassIsMatch(ref byte b, int p1, int p2) =>
-        Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref b, p1)) == Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref b, p2))
-        && Unsafe.Add(ref b, p1 + 4) == Unsafe.Add(ref b, p2 + 4);
+        Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref b, (nuint)(uint)p1)) == Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref b, (nuint)(uint)p2))
+        && Unsafe.Add(ref b, (nuint)(uint)(p1 + 4)) == Unsafe.Add(ref b, (nuint)(uint)(p2 + 4));
+
+    /// <summary>As <see cref="Read64"/>, for an index known not to be negative (a free zero extension instead of a sign extension).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong Read64U(ref byte b, int i)
+    {
+        ulong w = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref b, (nuint)(uint)i));
+        return BitConverter.IsLittleEndian ? w : BinaryPrimitives.ReverseEndianness(w);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static long PutCode(ref byte storage, long bitPos, uint code) =>
@@ -603,7 +612,7 @@ internal sealed partial class EncoderCore
         // The last 16 bytes of the input stay literals; other chunks keep a margin of one minimum match, which
         // also keeps every eight-byte load inside the block.
         int ipLimit = inputIdx + Math.Min(blockSize - OnePassMinMatch, inputSize - Constants.WindowGap);
-        int nextHash = OnePassHash(Read64(ref b, ++ip), shift);
+        int nextHash = OnePassHash(Read64U(ref b, ++ip), shift);
         for (;;)
         {
             // Step 1: scan for a five-byte match, stepping further apart the longer nothing is found.
@@ -618,15 +627,15 @@ internal sealed partial class EncoderCore
                 ip = nextIp;
                 nextIp = ip + bytesBetweenHashLookups;
                 if (nextIp > ipLimit) goto Done;
-                nextHash = OnePassHash(Read64(ref b, nextIp), shift);
+                nextHash = OnePassHash(Read64U(ref b, nextIp), shift);
                 candidate = ip - lastDistance;
                 if (OnePassIsMatch(ref b, ip, candidate) && candidate < ip)
                 {
-                    Unsafe.Add(ref table, hash) = ip;
+                    Unsafe.Add(ref table, (nuint)(uint)(hash)) = ip;
                     break;
                 }
-                candidate = Unsafe.Add(ref table, hash);
-                Unsafe.Add(ref table, hash) = ip;
+                candidate = Unsafe.Add(ref table, (nuint)(uint)(hash));
+                Unsafe.Add(ref table, (nuint)(uint)(hash)) = ip;
             }
             while (!OnePassIsMatch(ref b, ip, candidate));
             if (ip - candidate > maxDistance) goto Trawl;
@@ -634,7 +643,7 @@ internal sealed partial class EncoderCore
             // Step 2: emit the match with the literals before it, then look for another match right after.
             {
                 int matchBase = ip;
-                int matched = OnePassMinMatch + MatchLength(ref Unsafe.Add(ref b, candidate + OnePassMinMatch), ref Unsafe.Add(ref b, ip + OnePassMinMatch), ipEnd - ip - OnePassMinMatch);
+                int matched = OnePassMinMatch + MatchLength(ref Unsafe.Add(ref b, (nuint)(uint)(candidate + OnePassMinMatch)), ref Unsafe.Add(ref b, (nuint)(uint)(ip + OnePassMinMatch)), ipEnd - ip - OnePassMinMatch);
                 int distance = matchBase - candidate;
                 int insert = matchBase - nextEmit;
                 ip += matched;
@@ -666,19 +675,19 @@ internal sealed partial class EncoderCore
                 nextEmit = ip;
                 if (ip >= ipLimit) goto Done;
                 // Hash some positions inside the copy before continuing at its end.
-                ulong inputBytes = Read64(ref b, ip - 3);
+                ulong inputBytes = Read64U(ref b, ip - 3);
                 int curHash = OnePassHashAt(inputBytes, 3, shift);
-                Unsafe.Add(ref table, OnePassHashAt(inputBytes, 0, shift)) = ip - 3;
-                Unsafe.Add(ref table, OnePassHashAt(inputBytes, 1, shift)) = ip - 2;
-                Unsafe.Add(ref table, OnePassHashAt(inputBytes, 2, shift)) = ip - 1;
-                candidate = Unsafe.Add(ref table, curHash);
-                Unsafe.Add(ref table, curHash) = ip;
+                Unsafe.Add(ref table, (nuint)(uint)(OnePassHashAt(inputBytes, 0, shift))) = ip - 3;
+                Unsafe.Add(ref table, (nuint)(uint)(OnePassHashAt(inputBytes, 1, shift))) = ip - 2;
+                Unsafe.Add(ref table, (nuint)(uint)(OnePassHashAt(inputBytes, 2, shift))) = ip - 1;
+                candidate = Unsafe.Add(ref table, (nuint)(uint)(curHash));
+                Unsafe.Add(ref table, (nuint)(uint)(curHash)) = ip;
             }
             while (OnePassIsMatch(ref b, ip, candidate))
             {
                 // Another match immediately: no literals in between.
                 int matchBase = ip;
-                int matched = OnePassMinMatch + MatchLength(ref Unsafe.Add(ref b, candidate + OnePassMinMatch), ref Unsafe.Add(ref b, ip + OnePassMinMatch), ipEnd - ip - OnePassMinMatch);
+                int matched = OnePassMinMatch + MatchLength(ref Unsafe.Add(ref b, (nuint)(uint)(candidate + OnePassMinMatch)), ref Unsafe.Add(ref b, (nuint)(uint)(ip + OnePassMinMatch)), ipEnd - ip - OnePassMinMatch);
                 if (ip - candidate > maxDistance) break;
                 ip += matched;
                 lastDistance = matchBase - candidate;
@@ -686,15 +695,15 @@ internal sealed partial class EncoderCore
                 bp = EmitDistance(lastDistance, ref codes, ref st, bp);
                 nextEmit = ip;
                 if (ip >= ipLimit) goto Done;
-                ulong inputBytes = Read64(ref b, ip - 3);
+                ulong inputBytes = Read64U(ref b, ip - 3);
                 int curHash = OnePassHashAt(inputBytes, 3, shift);
-                Unsafe.Add(ref table, OnePassHashAt(inputBytes, 0, shift)) = ip - 3;
-                Unsafe.Add(ref table, OnePassHashAt(inputBytes, 1, shift)) = ip - 2;
-                Unsafe.Add(ref table, OnePassHashAt(inputBytes, 2, shift)) = ip - 1;
-                candidate = Unsafe.Add(ref table, curHash);
-                Unsafe.Add(ref table, curHash) = ip;
+                Unsafe.Add(ref table, (nuint)(uint)(OnePassHashAt(inputBytes, 0, shift))) = ip - 3;
+                Unsafe.Add(ref table, (nuint)(uint)(OnePassHashAt(inputBytes, 1, shift))) = ip - 2;
+                Unsafe.Add(ref table, (nuint)(uint)(OnePassHashAt(inputBytes, 2, shift))) = ip - 1;
+                candidate = Unsafe.Add(ref table, (nuint)(uint)(curHash));
+                Unsafe.Add(ref table, (nuint)(uint)(curHash)) = ip;
             }
-            nextHash = OnePassHash(Read64(ref b, ++ip), shift);
+            nextHash = OnePassHash(Read64U(ref b, ++ip), shift);
         }
     Done:
         nextEmitOut = nextEmit;

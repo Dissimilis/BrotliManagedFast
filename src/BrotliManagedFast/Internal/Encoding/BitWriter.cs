@@ -84,7 +84,7 @@ internal sealed class BitWriter : IDisposable
         {
             uint c = Unsafe.Add(ref code, Unsafe.Add(ref input, start + j));
             int n = (int)(c >> 16);
-            ref byte dst = ref Unsafe.Add(ref storage, (int)(bitPos >> 3));
+            ref byte dst = ref Unsafe.Add(ref storage, (nint)(bitPos >> 3));
             ulong v = ((ulong)(c & 0xFFFF) << (int)(bitPos & 7)) | dst;
             if (BitConverter.IsLittleEndian)
             {
@@ -114,7 +114,7 @@ internal sealed class BitWriter : IDisposable
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long Put(ref byte storage, long bitPos, int nBits, ulong value)
     {
-        ref byte dst = ref Unsafe.Add(ref storage, (int)(bitPos >> 3));
+        ref byte dst = ref Unsafe.Add(ref storage, (nint)(bitPos >> 3));
         ulong v = (value << (int)(bitPos & 7)) | dst;
         Store64(ref dst, v);
         return bitPos + nBits;
