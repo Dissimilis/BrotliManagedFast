@@ -2340,7 +2340,7 @@ internal sealed class DecoderCore
             int len = i;
             if (transformIdx == Transforms.IdentityCutOff)
             {
-                word.CopyTo(rbArray.AsSpan(pos));
+                Transforms.CopyWord(rbArray.AsSpan(pos), word);
             }
             else
             {
@@ -2581,7 +2581,7 @@ internal sealed class DecoderCore
                     int len = i;
                     if (transformIdx == Transforms.IdentityCutOff)
                     {
-                        word.CopyTo(rbArray.AsSpan(pos));
+                        Transforms.CopyWord(rbArray.AsSpan(pos), word);
                     }
                     else
                     {

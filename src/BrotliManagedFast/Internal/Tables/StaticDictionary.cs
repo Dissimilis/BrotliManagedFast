@@ -1,4 +1,6 @@
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 
 namespace BrotliManagedFast.Internal;
 
@@ -58,6 +60,9 @@ internal static partial class Transforms
     /// </summary>
     public static int TransformDictionaryWord(Span<byte> dst, ReadOnlySpan<byte> word, int len, int transformIdx)
     {
+        // Prefixes and suffixes are at most eight bytes: with sixteen bytes of room past the word each is one
+        // eight-byte store (the bytes past its length are overwritten next or lie beyond the result).
+        if (dst.Length >= len + 16) return TransformFast(dst, word, len, transformIdx);
         ReadOnlySpan<byte> data = Data;
         ReadOnlySpan<byte> ps = PrefixSuffix;
         ReadOnlySpan<ushort> map = PrefixSuffixMap;
@@ -82,13 +87,84 @@ internal static partial class Transforms
             len -= skip;
         }
         while (i < len) dst[idx++] = word[wordStart + i++];
+        Uppercase(dst, idx, len, type);
+
+        int suffixLen = ps[suffixIdx++];
+        while (suffixLen-- > 0) dst[idx++] = ps[suffixIdx++];
+        return idx;
+    }
+
+    private static int TransformFast(Span<byte> dst, ReadOnlySpan<byte> word, int len, int transformIdx)
+    {
+        byte[] affixes = Affixes;
+        int t = transformIdx << 4;
+        ref byte d = ref MemoryMarshal.GetReference(dst);
+        int prefixLen = AffixLengths[transformIdx * 2];
+        int suffixLen = AffixLengths[transformIdx * 2 + 1];
+        int type = Data[transformIdx * 3 + 1];
+        Unsafe.WriteUnaligned(ref d, Unsafe.ReadUnaligned<ulong>(ref affixes[t]));
+        int wordStart = 0;
+        if (type <= OmitLast9)
+        {
+            len -= type;
+        }
+        else if (type >= OmitFirst1 && type <= OmitFirst9)
+        {
+            wordStart = type - (OmitFirst1 - 1);
+            len -= wordStart;
+        }
+        int idx = prefixLen;
+        if (len > 0)
+        {
+            CopyShort(ref Unsafe.Add(ref d, idx), ref Unsafe.Add(ref MemoryMarshal.GetReference(word), wordStart), len);
+            idx += len;
+            Uppercase(dst, idx, len, type);
+        }
+        Unsafe.WriteUnaligned(ref Unsafe.Add(ref d, idx), Unsafe.ReadUnaligned<ulong>(ref affixes[t + 8]));
+        return idx + suffixLen;
+    }
+
+    /// <summary>Copies a dictionary word unchanged to the start of <paramref name="dst"/>.</summary>
+    public static void CopyWord(Span<byte> dst, ReadOnlySpan<byte> word)
+    {
+        if (dst.Length >= word.Length + 16) CopyShort(ref MemoryMarshal.GetReference(dst), ref MemoryMarshal.GetReference(word), word.Length);
+        else word.CopyTo(dst);
+    }
+
+    /// <summary>Copies 1 to 24 bytes as two overlapping unaligned moves (bytes one at a time below four).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static void CopyShort(ref byte dst, ref byte src, int len)
+    {
+        if (len >= 16)
+        {
+            Unsafe.CopyBlockUnaligned(ref dst, ref src, 16);
+            Unsafe.CopyBlockUnaligned(ref Unsafe.Add(ref dst, len - 16), ref Unsafe.Add(ref src, len - 16), 16);
+        }
+        else if (len >= 8)
+        {
+            Unsafe.WriteUnaligned(ref dst, Unsafe.ReadUnaligned<ulong>(ref src));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, len - 8), Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref src, len - 8)));
+        }
+        else if (len >= 4)
+        {
+            Unsafe.WriteUnaligned(ref dst, Unsafe.ReadUnaligned<uint>(ref src));
+            Unsafe.WriteUnaligned(ref Unsafe.Add(ref dst, len - 4), Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref src, len - 4)));
+        }
+        else
+        {
+            for (int i = 0; i < len; i++) Unsafe.Add(ref dst, i) = Unsafe.Add(ref src, i);
+        }
+    }
+
+    private static void Uppercase(Span<byte> dst, int end, int len, int type)
+    {
         if (type == UppercaseFirst)
         {
-            if (len > 0) ToUpperCase(dst.Slice(idx - len));
+            if (len > 0) ToUpperCase(dst.Slice(end - len));
         }
         else if (type == UppercaseAll)
         {
-            int p = idx - len;
+            int p = end - len;
             int remaining = len;
             while (remaining > 0)
             {
@@ -97,9 +173,30 @@ internal static partial class Transforms
                 remaining -= step;
             }
         }
+    }
 
-        int suffixLen = ps[suffixIdx++];
-        while (suffixLen-- > 0) dst[idx++] = ps[suffixIdx++];
-        return idx;
+    /// <summary>Sixteen bytes per transform: its prefix in the first eight, its suffix in the second (none is longer).</summary>
+    private static readonly byte[] Affixes = BuildAffixes(out AffixLengths);
+
+    /// <summary>Two bytes per transform: the lengths of its prefix and its suffix.</summary>
+    private static readonly byte[] AffixLengths;
+
+    private static byte[] BuildAffixes(out byte[] lengths)
+    {
+        ReadOnlySpan<byte> data = Data;
+        ReadOnlySpan<byte> ps = PrefixSuffix;
+        ReadOnlySpan<ushort> map = PrefixSuffixMap;
+        var a = new byte[Count * 16];
+        lengths = new byte[Count * 2];
+        for (int t = 0; t < Count; t++)
+        {
+            int p = map[data[t * 3]];
+            int s = map[data[t * 3 + 2]];
+            ps.Slice(p + 1, ps[p]).CopyTo(a.AsSpan(t * 16, 8));
+            ps.Slice(s + 1, ps[s]).CopyTo(a.AsSpan(t * 16 + 8, 8));
+            lengths[t * 2] = ps[p];
+            lengths[t * 2 + 1] = ps[s];
+        }
+        return a;
     }
 }
