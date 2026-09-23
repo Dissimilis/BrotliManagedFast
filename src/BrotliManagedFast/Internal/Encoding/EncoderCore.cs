@@ -72,6 +72,22 @@ internal readonly struct QualityParams
     };
 }
 
+/// <summary>Whether the greedy parser probes the last distance before its table, as a type argument.</summary>
+internal interface IGreedyMode
+{
+    bool ProbeLast { get; }
+}
+
+internal struct GreedyPlain : IGreedyMode
+{
+    public bool ProbeLast => false;
+}
+
+internal struct GreedyProbeLast : IGreedyMode
+{
+    public bool ProbeLast => true;
+}
+
 /// <summary>Keys the quick parser probes per search, as a type argument so the count is a JIT constant.</summary>
 internal interface IQuickSweep
 {
@@ -682,7 +698,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     /// Greedy parser for the fast qualities: one hash-table probe per position, 4-byte tag check, no chains,
     /// no lazy matching, and skipping acceleration through incompressible stretches.
     /// </summary>
-    private void FindCommandsGreedy(long end)
+    private void FindCommandsGreedy<TMode>(long end) where TMode : struct, IGreedyMode
     {
         _numCommands = 0;
         long pos = _streamPos;
@@ -702,6 +718,9 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         int idx = (int)(pos - bufBase);
         long c;
         int ci;
+        // The earliest stream position a copy may start at, and the last distance used (quality 2 probes it).
+        int minIdx = (int)(minCand - bufBase);
+        int lastDist = _distCache[0];
         // Interior loop. The word of the next probe position is loaded before the candidate is checked, so
         // the table load of the next iteration does not wait on this iteration's compare (reference trawl loop).
         if (idx <= interiorEnd)
@@ -730,9 +749,23 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                     }
 #endif
                 }
-                // 1. The table candidate. Live entries are stream positions inside the buffer (Slide clears the
-                //    rest), so the only remaining condition is the window distance, tested after the tag matched.
-                // Table entries are buffer indexes of stream positions (never the prefix dictionary).
+                // 0. At quality 2, the last distance first, as the reference's H2 does: it codes in a few bits.
+                if (default(TMode).ProbeLast && idx - lastDist >= minIdx)
+                {
+                    int li = idx - lastDist;
+                    uint ltag = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, li));
+                    if (!BitConverter.IsLittleEndian) ltag = BinaryPrimitives.ReverseEndianness(ltag);
+                    if (ltag == cur)
+                    {
+                        ci = li;
+                        pos = idx + bufBase;
+                        c = ci + bufBase;
+                        goto Match;
+                    }
+                }
+                // 1. The table candidate: the buffer index of a stream position (never the prefix dictionary; Slide
+                //    clears entries that leave the buffer), so the only remaining condition is the window
+                //    distance, tested after the tag matched.
                 if (cand != int.MinValue)
                 {
                     ci = cand;
@@ -771,6 +804,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                     int len = MinMatch + CommonLength(ci + MinMatch, idx + MinMatch, maxLen - MinMatch);
                     int dist = DistanceFor(pos, c);
                     AddCommand((int)(insertStart - bufBase), (int)(pos - insertStart), len, dist);
+                    lastDist = _distCache[0];
                     skip = 32;
                     // Insert the first positions of the match (bounded): the next iteration probes pos + len
                     // directly, so a continuing repeat costs one lookup.
@@ -1704,7 +1738,8 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             if (_q.Sweep == 2) FindCommandsQuick<Sweep2>(end);
             else FindCommandsQuick<Sweep4>(end);
         }
-        else FindCommandsGreedy(end);
+        else if (_quality == 2) FindCommandsGreedy<GreedyProbeLast>(end);
+        else FindCommandsGreedy<GreedyPlain>(end);
         if (_mb != null)
         {
             StoreSplitMetablock(start, end, length, isLast, saved0, saved1, saved2, saved3, savedPushed, startBit);
