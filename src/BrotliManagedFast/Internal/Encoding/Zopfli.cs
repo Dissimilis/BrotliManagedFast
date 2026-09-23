@@ -362,7 +362,7 @@ internal sealed class ZopfliParser
     private readonly StartPosQueue _queue = new();
     private Node[] _nodes = Array.Empty<Node>();
     private int[] _numMatches = Array.Empty<int>();
-    private BackwardMatch[] _matches = new BackwardMatch[1 << 16];
+    private BackwardMatch[] _matches = Array.Empty<BackwardMatch>();
 
     // Commands of the current chunk, kept so the second pass can read them (insert, copy, code, distance).
     private struct Cmd
@@ -408,7 +408,36 @@ internal sealed class ZopfliParser
     public BinaryTreeHasher Hasher => _hasher;
 
     /// <summary>Returns the parser's pooled buffers; it is unusable afterwards.</summary>
-    public void ReleaseBuffers() => _hasher.ReleaseBuffers();
+    public void ReleaseBuffers()
+    {
+        _hasher.ReleaseBuffers();
+        Return(ref _nodes);
+        Return(ref _numMatches);
+        Return(ref _literalCosts);
+        Return(ref _matches);
+    }
+
+    /// <summary>Replaces <paramref name="a"/> with a pooled array of at least <paramref name="n"/> elements; the contents are not kept.</summary>
+    private static void Rent<T>(ref T[] a, int n)
+    {
+        Return(ref a);
+        a = ArrayPool<T>.Shared.Rent(n);
+    }
+
+    private static void Return<T>(ref T[] a)
+    {
+        if (a.Length != 0) ArrayPool<T>.Shared.Return(a);
+        a = Array.Empty<T>();
+    }
+
+    /// <summary>Doubles the match list, keeping its first <paramref name="used"/> entries.</summary>
+    private void GrowMatches(int used)
+    {
+        BackwardMatch[] larger = ArrayPool<BackwardMatch>.Shared.Rent(Math.Max(_matches.Length * 2, used + MaxNumMatches));
+        Array.Copy(_matches, larger, used);
+        ArrayPool<BackwardMatch>.Shared.Return(_matches);
+        _matches = larger;
+    }
 
     // ------------------------------------------------------------------ helpers
 
@@ -1117,9 +1146,11 @@ internal sealed class ZopfliParser
         _numBytes = numBytes;
         _prefixLength = prefixLength;
         _useDictionary = useDictionary;
-        if (_nodes.Length < numBytes + 1) _nodes = new Node[Math.Max(numBytes + 1, _nodes.Length * 2)];
-        if (_numMatches.Length < numBytes) _numMatches = new int[Math.Max(numBytes, _numMatches.Length * 2)];
-        if (_literalCosts.Length < numBytes + 2) _literalCosts = new float[Math.Max(numBytes + 2, _literalCosts.Length * 2)];
+        // Pooled, and so dirty: every entry is written before it is read.
+        if (_nodes.Length < numBytes + 1) Rent(ref _nodes, numBytes + 1);
+        if (_numMatches.Length < numBytes) Rent(ref _numMatches, numBytes);
+        if (_literalCosts.Length < numBytes + 2) Rent(ref _literalCosts, numBytes + 2);
+        if (_matches.Length == 0) Rent(ref _matches, Math.Max(1 << 16, numBytes));
         if (_costDist.Length < _distanceAlphabetLimit) _costDist = new float[_distanceAlphabetLimit];
         _distanceHistogramSize = _distanceAlphabetLimit;
 
@@ -1130,7 +1161,7 @@ internal sealed class ZopfliParser
             long pos = position + i;
             long maxDistance = Math.Min(pos - historyStart, maxBackwardLimit);
             int maxLength = numBytes - i;
-            if (curMatchPos + MaxNumMatches > _matches.Length) Array.Resize(ref _matches, Math.Max(_matches.Length * 2, curMatchPos + MaxNumMatches));
+            if (curMatchPos + MaxNumMatches > _matches.Length) GrowMatches(curMatchPos);
             int found = _hasher.FindAllMatches(buf, bufBase, pos, maxLength, maxDistance, _shortMatchMaxBackward, _matches, curMatchPos);
             if (_useDictionary)
             {
