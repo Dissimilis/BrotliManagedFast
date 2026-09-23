@@ -22,6 +22,7 @@ internal static class HuffmanEncoder
         public readonly byte[] RleExtra = new byte[MaxAlphabet];
         public readonly byte[] CodeLengthBitdepth = new byte[Constants.CodeLengthCodes];
         public readonly ushort[] CodeLengthSymbols = new ushort[Constants.CodeLengthCodes];
+        public readonly ulong[] SortKeys = new ulong[MaxAlphabet];
     }
 
     [ThreadStatic]
@@ -53,30 +54,19 @@ internal static class HuffmanEncoder
         }
     }
 
-    private static int Compare(in TreeNode a, in TreeNode b)
+    /// <summary>
+    /// Sorts the n leaves by count, then by descending symbol, the reference's order. Symbols are distinct, so the
+    /// order has no ties and any sort gives the reference's result: here one of packed keys, the count above the
+    /// complemented symbol.
+    /// </summary>
+    private static void SortNodes(TreeNode[] items, int n, ulong[] keys)
     {
-        if (a.TotalCount != b.TotalCount) return a.TotalCount < b.TotalCount ? -1 : 1;
-        return a.IndexRightOrValue > b.IndexRightOrValue ? -1 : a.IndexRightOrValue < b.IndexRightOrValue ? 1 : 0;
-    }
-
-    private static void SortNodes(TreeNode[] items, int n)
-    {
-        // Insertion sort with shell gaps (n is at most ~1200).
-        ReadOnlySpan<int> gaps = stackalloc int[] { 132, 57, 23, 10, 4, 1 };
-        foreach (int gap in gaps)
+        for (int i = 0; i < n; i++) keys[i] = ((ulong)items[i].TotalCount << 16) | (ushort)~items[i].IndexRightOrValue;
+        Array.Sort(keys, 0, n);
+        for (int i = 0; i < n; i++)
         {
-            if (gap >= n) continue;
-            for (int i = gap; i < n; i++)
-            {
-                TreeNode tmp = items[i];
-                int j = i;
-                while (j >= gap && Compare(items[j - gap], tmp) > 0)
-                {
-                    items[j] = items[j - gap];
-                    j -= gap;
-                }
-                items[j] = tmp;
-            }
+            ulong k = keys[i];
+            items[i] = new TreeNode { TotalCount = (uint)(k >> 16), IndexLeft = -1, IndexRightOrValue = (short)(ushort)~(ushort)k };
         }
     }
 
@@ -87,7 +77,8 @@ internal static class HuffmanEncoder
     public static void CreateHuffmanTree(ReadOnlySpan<uint> histogram, int length, int treeLimit, byte[] depth)
     {
         Array.Clear(depth, 0, length);
-        TreeNode[] tree = length <= Scratch.MaxAlphabet ? GetScratch().Tree : new TreeNode[2 * length + 1];
+        Scratch scratch = GetScratch();
+        TreeNode[] tree = length <= Scratch.MaxAlphabet ? scratch.Tree : new TreeNode[2 * length + 1];
         var sentinel = new TreeNode { TotalCount = uint.MaxValue, IndexLeft = -1, IndexRightOrValue = -1 };
         for (uint countLimit = 1; ; countLimit *= 2)
         {
@@ -107,7 +98,7 @@ internal static class HuffmanEncoder
                 depth[tree[0].IndexRightOrValue] = 1;
                 return;
             }
-            SortNodes(tree, n);
+            SortNodes(tree, n, scratch.SortKeys);
             tree[n] = sentinel;
             tree[n + 1] = sentinel;
             int ii = 0;
@@ -127,9 +118,11 @@ internal static class HuffmanEncoder
         }
     }
 
+    private static ReadOnlySpan<byte> ReverseNibble => new byte[] { 0x00, 0x08, 0x04, 0x0C, 0x02, 0x0A, 0x06, 0x0E, 0x01, 0x09, 0x05, 0x0D, 0x03, 0x0B, 0x07, 0x0F };
+
     private static ushort ReverseBits(int numBits, ushort bits)
     {
-        ReadOnlySpan<byte> lut = stackalloc byte[] { 0x00, 0x08, 0x04, 0x0C, 0x02, 0x0A, 0x06, 0x0E, 0x01, 0x09, 0x05, 0x0D, 0x03, 0x0B, 0x07, 0x0F };
+        ReadOnlySpan<byte> lut = ReverseNibble;
         int retval = lut[bits & 0x0F];
         for (int i = 4; i < numBits; i += 4)
         {
