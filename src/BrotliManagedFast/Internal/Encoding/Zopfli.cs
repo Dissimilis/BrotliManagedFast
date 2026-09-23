@@ -372,7 +372,9 @@ internal sealed class ZopfliParser
     /// <summary>Copy length above which only the longest match is considered (150 at quality 10, 325 at 11).</summary>
     private readonly int _maxZopfliLen;
     /// <summary>Command start positions expanded per position (1 at quality 10, 5 at 11).</summary>
-    private readonly int _maxCandidates;
+    private int _maxCandidates;
+    private readonly int _candidates;
+    private readonly int _lastPassCandidates;
     /// <summary>Shortest-path passes; the second uses the cost model of the first pass's commands.</summary>
     private readonly int _passes;
     private readonly uint[] _dictMatches = new uint[StaticDictionaryMatcher.MaxMatchLength + 1];
@@ -380,13 +382,15 @@ internal sealed class ZopfliParser
     private int _prefixLength;
     private bool _useDictionary;
 
-    public ZopfliParser(int treeBits, int distanceAlphabetLimit, long maxDistanceLimit, int maxZopfliLen, int maxCandidates, int passes)
+    public ZopfliParser(int treeBits, int distanceAlphabetLimit, long maxDistanceLimit, int maxZopfliLen, int maxCandidates, int passes, int lastPassCandidates)
     {
         _hasher = new BinaryTreeHasher(treeBits);
         _distanceAlphabetLimit = distanceAlphabetLimit;
         _maxDistanceLimit = maxDistanceLimit;
         _maxZopfliLen = maxZopfliLen;
         _maxCandidates = maxCandidates;
+        _candidates = maxCandidates;
+        _lastPassCandidates = lastPassCandidates;
         _passes = passes;
     }
 
@@ -1106,6 +1110,8 @@ internal sealed class ZopfliParser
                 var stub = new Node { Length = 1, Distance = 0, DcodeInsertLength = 0, U = Unsafe.As<float, uint>(ref inf) };
                 for (int n = 0; n <= numBytes; n++) _nodes[n] = stub;
             }
+            // A third or later final pass refines a path that has mostly settled, so it expands fewer starts.
+            _maxCandidates = pass >= 2 && pass == _passes - 1 ? _lastPassCandidates : _candidates;
             if (pass == 0) SetCostFromLiteralCosts(buf, startIdx);
             else SetCostFromCommands(buf, bufBase, position, origLastInsertLen);
             origCache.CopyTo(distCache);

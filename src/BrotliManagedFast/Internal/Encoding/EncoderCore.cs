@@ -28,13 +28,15 @@ internal readonly struct QualityParams
     public readonly int ZopfliLen;    // copy length above which only the longest match is considered
     public readonly int ZopfliCandidates;   // command start positions expanded per position
     public readonly int ZopfliPasses; // shortest-path passes (the second uses the first pass's statistics)
+    public readonly int ZopfliLastPassCandidates;   // command start positions per position in a third or later final pass
 
     public QualityParams(int hashBits, int chainDepth, bool lazy, int niceLength, int blockBits, int hashStep, int bucketBits = 0, int slotBits = 0, int sweep = 0,
-        bool zopfli = false, int zopfliLen = 0, int zopfliCandidates = 0, int zopfliPasses = 0)
+        bool zopfli = false, int zopfliLen = 0, int zopfliCandidates = 0, int zopfliPasses = 0, int zopfliLastPassCandidates = 0)
     {
         HashBits = hashBits; ChainDepth = chainDepth; Lazy = lazy; NiceLength = niceLength; BlockBits = blockBits; HashStep = hashStep;
         BucketBits = bucketBits; SlotBits = slotBits; Sweep = sweep;
         Zopfli = zopfli; ZopfliLen = zopfliLen; ZopfliCandidates = zopfliCandidates; ZopfliPasses = zopfliPasses;
+        ZopfliLastPassCandidates = zopfliLastPassCandidates != 0 ? zopfliLastPassCandidates : zopfliCandidates;
     }
 
     public bool UseBuckets => BucketBits != 0;
@@ -62,9 +64,11 @@ internal readonly struct QualityParams
         9 => new QualityParams(18, 256, true, 512, 18, 1, 15, 8),
         // Qualities 10 and 11 run the shortest-path parser over a binary-tree hasher and split the metablock
         // into blocks with per-context histograms; 10 expands one command start per position and takes the
-        // longest match above 150 bytes, 11 expands five and runs a second pass over the first pass's statistics.
+        // longest match above 150 bytes, 11 expands five and runs two more passes over the previous pass's statistics.
         10 => new QualityParams(17, 0, false, 0, 22, 1, zopfli: true, zopfliLen: 150, zopfliCandidates: 1, zopfliPasses: 1),
-        _ => new QualityParams(17, 0, false, 0, 22, 1, zopfli: true, zopfliLen: 325, zopfliCandidates: 5, zopfliPasses: 3),
+        // The third pass expands two starts instead of five: it keeps two thirds of that pass's gain (0.17 against
+        // 0.26 percent below native over seven files) for about half its time.
+        _ => new QualityParams(17, 0, false, 0, 22, 1, zopfli: true, zopfliLen: 325, zopfliCandidates: 5, zopfliPasses: 3, zopfliLastPassCandidates: 2),
     };
 }
 
@@ -341,7 +345,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                     treeBits = hintBits;
                 }
                 _zopfli = new ZopfliParser(treeBits, Constants.DistanceAlphabetSize(0, 0, _largeWindow ? Constants.LargeMaxDistanceBits : Constants.MaxDistanceBits),
-                    DistanceParams.Create(0, 0, _largeWindow).MaxDistance, _q.ZopfliLen, _q.ZopfliCandidates, _q.ZopfliPasses);
+                    DistanceParams.Create(0, 0, _largeWindow).MaxDistance, _q.ZopfliLen, _q.ZopfliCandidates, _q.ZopfliPasses, _q.ZopfliLastPassCandidates);
                 _mb = new MetaBlockSplit();
             }
             else if (options.Quality >= 7)
