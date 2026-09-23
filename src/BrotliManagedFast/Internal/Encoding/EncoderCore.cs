@@ -188,8 +188,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     /// <summary>Bytes hashed by the greedy parser (the reference's fast paths hash 5 or 6); the tag check stays 4 bytes.</summary>
     private const int GreedyHashBytes = 6;
     private const ulong GreedyHashMul = 0x1FE35A7BD3579BD3UL; // reference kHashMul64
-    /// <summary>Positions inserted per match in the greedy parser; 16 keeps the ratio, 3 (the reference's scheme) loses 0.5-0.9 points with a 4-byte hash.</summary>
-    private const int InsertLimit = 8;
+    /// <summary>
+    /// Positions inserted per match at quality 1: the first four. Eight were 0.9 percent smaller over seven files but
+    /// left text 7 to 9 percent slower, and slower than native; with four every text file stays below native's size.
+    /// </summary>
+    private const int InsertLimit = 4;
     /// <summary>Quality 2 has time to spare against native: twice the positions per match (and a 2^18 table).</summary>
     private const int InsertLimitQuality2 = 16;
     private const int MaxCopyLength = (1 << 24) + 2117; // largest copy length code range (see RFC 7932 5)
