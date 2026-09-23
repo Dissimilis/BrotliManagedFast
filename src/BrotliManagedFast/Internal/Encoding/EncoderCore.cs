@@ -1160,7 +1160,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         _distCache[1] = _distCache[0];
         _distCache[0] = distance;
         _distPushed++;
-        PrepareDistanceCandidates();
+        if (_numDistCandidates != 0) PrepareDistanceCandidates();
     }
 
     /// <summary>Port of PrepareDistanceCache: the four cached distances, then the near neighbours of the first two.</summary>
@@ -1577,6 +1577,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         _writer.JumpToByteBoundary();
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int GetInsertLengthCode(int insertlen)
     {
         if (insertlen < 6) return insertlen;
@@ -1591,6 +1592,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         return 23;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int GetCopyLengthCode(int copylen)
     {
         if (copylen < 10) return copylen - 2;
@@ -1603,6 +1605,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         return 23;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int CombineLengthCodes(int inscode, int copycode, bool useLastDistance)
     {
         int bits64 = (copycode & 0x7) | ((inscode & 0x7) << 3);
