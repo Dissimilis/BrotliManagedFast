@@ -316,15 +316,19 @@ internal sealed class ZopfliParser
         {
             int offset = ~Idx++ & 7;
             int len = Size;
-            At(offset) = posdata;
+            ref PosData q = ref MemoryMarshal.GetReference(_q.AsSpan());
+            // The rest of the ring is sorted, so the new entry moves forward until it stops, and nothing after
+            // that point can swap (the reference keeps comparing).
+            PosData item = posdata;
+            float costDiff = item.CostDiff;
             for (int i = 1; i < len; ++i)
             {
-                if (At(offset & 7).CostDiff > At((offset + 1) & 7).CostDiff)
-                {
-                    (At(offset & 7), At((offset + 1) & 7)) = (At((offset + 1) & 7), At(offset & 7));
-                }
+                ref PosData next = ref Unsafe.Add(ref q, (offset + 1) & 7);
+                if (!(costDiff > next.CostDiff)) break;
+                Unsafe.Add(ref q, offset & 7) = next;
                 ++offset;
             }
+            Unsafe.Add(ref q, offset & 7) = item;
         }
     }
 
