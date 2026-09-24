@@ -250,6 +250,153 @@ internal static class StaticDictionaryMatcher
         return true;
     }
 
+    /// <summary>The transforms that append a suffix to a whole identity word: <paramref name="s"/> starts after the word.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void IdentitySuffixes(ReadOnlySpan<byte> s, int id, int n, int l, Span<uint> matches)
+    {
+        if (s[0] == ' ')
+        {
+            AddMatch(id + n, l + 1, l, matches);
+            if (s[1] == 'a')
+            {
+                if (s[2] == ' ') AddMatch(id + 28 * n, l + 3, l, matches);
+                else if (s[2] == 's') { if (s[3] == ' ') AddMatch(id + 46 * n, l + 4, l, matches); }
+                else if (s[2] == 't') { if (s[3] == ' ') AddMatch(id + 60 * n, l + 4, l, matches); }
+                else if (s[2] == 'n') { if (s[3] == 'd' && s[4] == ' ') AddMatch(id + 10 * n, l + 5, l, matches); }
+            }
+            else if (s[1] == 'b')
+            {
+                if (s[2] == 'y' && s[3] == ' ') AddMatch(id + 38 * n, l + 4, l, matches);
+            }
+            else if (s[1] == 'i')
+            {
+                if (s[2] == 'n') { if (s[3] == ' ') AddMatch(id + 16 * n, l + 4, l, matches); }
+                else if (s[2] == 's') { if (s[3] == ' ') AddMatch(id + 47 * n, l + 4, l, matches); }
+            }
+            else if (s[1] == 'f')
+            {
+                if (s[2] == 'o') { if (s[3] == 'r' && s[4] == ' ') AddMatch(id + 25 * n, l + 5, l, matches); }
+                else if (s[2] == 'r') { if (s[3] == 'o' && s[4] == 'm' && s[5] == ' ') AddMatch(id + 37 * n, l + 6, l, matches); }
+            }
+            else if (s[1] == 'o')
+            {
+                if (s[2] == 'f') { if (s[3] == ' ') AddMatch(id + 8 * n, l + 4, l, matches); }
+                else if (s[2] == 'n') { if (s[3] == ' ') AddMatch(id + 45 * n, l + 4, l, matches); }
+            }
+            else if (s[1] == 'n')
+            {
+                if (s[2] == 'o' && s[3] == 't' && s[4] == ' ') AddMatch(id + 80 * n, l + 5, l, matches);
+            }
+            else if (s[1] == 't')
+            {
+                if (s[2] == 'h')
+                {
+                    if (s[3] == 'e') { if (s[4] == ' ') AddMatch(id + 5 * n, l + 5, l, matches); }
+                    else if (s[3] == 'a') { if (s[4] == 't' && s[5] == ' ') AddMatch(id + 29 * n, l + 6, l, matches); }
+                }
+                else if (s[2] == 'o') { if (s[3] == ' ') AddMatch(id + 17 * n, l + 4, l, matches); }
+            }
+            else if (s[1] == 'w')
+            {
+                if (s[2] == 'i' && s[3] == 't' && s[4] == 'h' && s[5] == ' ') AddMatch(id + 35 * n, l + 6, l, matches);
+            }
+        }
+        else if (s[0] == '"')
+        {
+            AddMatch(id + 19 * n, l + 1, l, matches);
+            if (s[1] == '>') AddMatch(id + 21 * n, l + 2, l, matches);
+        }
+        else if (s[0] == '.')
+        {
+            AddMatch(id + 20 * n, l + 1, l, matches);
+            if (s[1] == ' ')
+            {
+                AddMatch(id + 31 * n, l + 2, l, matches);
+                if (s[2] == 'T' && s[3] == 'h')
+                {
+                    if (s[4] == 'e') { if (s[5] == ' ') AddMatch(id + 43 * n, l + 6, l, matches); }
+                    else if (s[4] == 'i') { if (s[5] == 's' && s[6] == ' ') AddMatch(id + 75 * n, l + 7, l, matches); }
+                }
+            }
+        }
+        else if (s[0] == ',')
+        {
+            AddMatch(id + 76 * n, l + 1, l, matches);
+            if (s[1] == ' ') AddMatch(id + 14 * n, l + 2, l, matches);
+        }
+        else if (s[0] == '\n')
+        {
+            AddMatch(id + 22 * n, l + 1, l, matches);
+            if (s[1] == '\t') AddMatch(id + 50 * n, l + 2, l, matches);
+        }
+        else if (s[0] == ']') AddMatch(id + 24 * n, l + 1, l, matches);
+        else if (s[0] == '\'') AddMatch(id + 36 * n, l + 1, l, matches);
+        else if (s[0] == ':') AddMatch(id + 51 * n, l + 1, l, matches);
+        else if (s[0] == '(') AddMatch(id + 57 * n, l + 1, l, matches);
+        else if (s[0] == '=')
+        {
+            if (s[1] == '"') AddMatch(id + 70 * n, l + 2, l, matches);
+            else if (s[1] == '\'') AddMatch(id + 86 * n, l + 2, l, matches);
+        }
+        else if (s[0] == 'a')
+        {
+            if (s[1] == 'l' && s[2] == ' ') AddMatch(id + 84 * n, l + 3, l, matches);
+        }
+        else if (s[0] == 'e')
+        {
+            if (s[1] == 'd') { if (s[2] == ' ') AddMatch(id + 53 * n, l + 3, l, matches); }
+            else if (s[1] == 'r') { if (s[2] == ' ') AddMatch(id + 82 * n, l + 3, l, matches); }
+            else if (s[1] == 's') { if (s[2] == 't' && s[3] == ' ') AddMatch(id + 95 * n, l + 4, l, matches); }
+        }
+        else if (s[0] == 'f')
+        {
+            if (s[1] == 'u' && s[2] == 'l' && s[3] == ' ') AddMatch(id + 90 * n, l + 4, l, matches);
+        }
+        else if (s[0] == 'i')
+        {
+            if (s[1] == 'v') { if (s[2] == 'e' && s[3] == ' ') AddMatch(id + 92 * n, l + 4, l, matches); }
+            else if (s[1] == 'z') { if (s[2] == 'e' && s[3] == ' ') AddMatch(id + 100 * n, l + 4, l, matches); }
+        }
+        else if (s[0] == 'l')
+        {
+            if (s[1] == 'e') { if (s[2] == 's' && s[3] == 's' && s[4] == ' ') AddMatch(id + 93 * n, l + 5, l, matches); }
+            else if (s[1] == 'y') { if (s[2] == ' ') AddMatch(id + 61 * n, l + 3, l, matches); }
+        }
+        else if (s[0] == 'o')
+        {
+            if (s[1] == 'u' && s[2] == 's' && s[3] == ' ') AddMatch(id + 106 * n, l + 4, l, matches);
+        }
+    }
+
+    /// <summary>As <see cref="IdentitySuffixes"/> for an uppercased word.</summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static void UppercaseSuffixes(ReadOnlySpan<byte> s, int id, int n, int l, bool isAllCaps, Span<uint> matches)
+    {
+        if (s[0] == ' ') AddMatch(id + (isAllCaps ? 68 : 4) * n, l + 1, l, matches);
+        else if (s[0] == '"')
+        {
+            AddMatch(id + (isAllCaps ? 87 : 66) * n, l + 1, l, matches);
+            if (s[1] == '>') AddMatch(id + (isAllCaps ? 97 : 69) * n, l + 2, l, matches);
+        }
+        else if (s[0] == '.')
+        {
+            AddMatch(id + (isAllCaps ? 101 : 79) * n, l + 1, l, matches);
+            if (s[1] == ' ') AddMatch(id + (isAllCaps ? 114 : 88) * n, l + 2, l, matches);
+        }
+        else if (s[0] == ',')
+        {
+            AddMatch(id + (isAllCaps ? 112 : 99) * n, l + 1, l, matches);
+            if (s[1] == ' ') AddMatch(id + (isAllCaps ? 107 : 58) * n, l + 2, l, matches);
+        }
+        else if (s[0] == '\'') AddMatch(id + (isAllCaps ? 94 : 74) * n, l + 1, l, matches);
+        else if (s[0] == '(') AddMatch(id + (isAllCaps ? 113 : 78) * n, l + 1, l, matches);
+        else if (s[0] == '=')
+        {
+            if (s[1] == '"') AddMatch(id + (isAllCaps ? 105 : 104) * n, l + 2, l, matches);
+            else if (s[1] == '\'') AddMatch(id + (isAllCaps ? 116 : 108) * n, l + 2, l, matches);
+        }
+    }
+
     /// <summary>
     /// Fills <paramref name="matches"/>[len] (38 entries, initialised to <see cref="InvalidMatch"/>) with the
     /// smallest (word index &lt;&lt; 5 | length code) for every match of that length, for lengths from
@@ -300,119 +447,7 @@ internal static class StaticDictionaryMatcher
                         hasFoundMatch = true;
                     }
                     if (matchlen < l || l + 6 >= maxLength) continue;
-                    ReadOnlySpan<byte> s = data.Slice(l);
-                    if (s[0] == ' ')
-                    {
-                        AddMatch(id + n, l + 1, l, matches);
-                        if (s[1] == 'a')
-                        {
-                            if (s[2] == ' ') AddMatch(id + 28 * n, l + 3, l, matches);
-                            else if (s[2] == 's') { if (s[3] == ' ') AddMatch(id + 46 * n, l + 4, l, matches); }
-                            else if (s[2] == 't') { if (s[3] == ' ') AddMatch(id + 60 * n, l + 4, l, matches); }
-                            else if (s[2] == 'n') { if (s[3] == 'd' && s[4] == ' ') AddMatch(id + 10 * n, l + 5, l, matches); }
-                        }
-                        else if (s[1] == 'b')
-                        {
-                            if (s[2] == 'y' && s[3] == ' ') AddMatch(id + 38 * n, l + 4, l, matches);
-                        }
-                        else if (s[1] == 'i')
-                        {
-                            if (s[2] == 'n') { if (s[3] == ' ') AddMatch(id + 16 * n, l + 4, l, matches); }
-                            else if (s[2] == 's') { if (s[3] == ' ') AddMatch(id + 47 * n, l + 4, l, matches); }
-                        }
-                        else if (s[1] == 'f')
-                        {
-                            if (s[2] == 'o') { if (s[3] == 'r' && s[4] == ' ') AddMatch(id + 25 * n, l + 5, l, matches); }
-                            else if (s[2] == 'r') { if (s[3] == 'o' && s[4] == 'm' && s[5] == ' ') AddMatch(id + 37 * n, l + 6, l, matches); }
-                        }
-                        else if (s[1] == 'o')
-                        {
-                            if (s[2] == 'f') { if (s[3] == ' ') AddMatch(id + 8 * n, l + 4, l, matches); }
-                            else if (s[2] == 'n') { if (s[3] == ' ') AddMatch(id + 45 * n, l + 4, l, matches); }
-                        }
-                        else if (s[1] == 'n')
-                        {
-                            if (s[2] == 'o' && s[3] == 't' && s[4] == ' ') AddMatch(id + 80 * n, l + 5, l, matches);
-                        }
-                        else if (s[1] == 't')
-                        {
-                            if (s[2] == 'h')
-                            {
-                                if (s[3] == 'e') { if (s[4] == ' ') AddMatch(id + 5 * n, l + 5, l, matches); }
-                                else if (s[3] == 'a') { if (s[4] == 't' && s[5] == ' ') AddMatch(id + 29 * n, l + 6, l, matches); }
-                            }
-                            else if (s[2] == 'o') { if (s[3] == ' ') AddMatch(id + 17 * n, l + 4, l, matches); }
-                        }
-                        else if (s[1] == 'w')
-                        {
-                            if (s[2] == 'i' && s[3] == 't' && s[4] == 'h' && s[5] == ' ') AddMatch(id + 35 * n, l + 6, l, matches);
-                        }
-                    }
-                    else if (s[0] == '"')
-                    {
-                        AddMatch(id + 19 * n, l + 1, l, matches);
-                        if (s[1] == '>') AddMatch(id + 21 * n, l + 2, l, matches);
-                    }
-                    else if (s[0] == '.')
-                    {
-                        AddMatch(id + 20 * n, l + 1, l, matches);
-                        if (s[1] == ' ')
-                        {
-                            AddMatch(id + 31 * n, l + 2, l, matches);
-                            if (s[2] == 'T' && s[3] == 'h')
-                            {
-                                if (s[4] == 'e') { if (s[5] == ' ') AddMatch(id + 43 * n, l + 6, l, matches); }
-                                else if (s[4] == 'i') { if (s[5] == 's' && s[6] == ' ') AddMatch(id + 75 * n, l + 7, l, matches); }
-                            }
-                        }
-                    }
-                    else if (s[0] == ',')
-                    {
-                        AddMatch(id + 76 * n, l + 1, l, matches);
-                        if (s[1] == ' ') AddMatch(id + 14 * n, l + 2, l, matches);
-                    }
-                    else if (s[0] == '\n')
-                    {
-                        AddMatch(id + 22 * n, l + 1, l, matches);
-                        if (s[1] == '\t') AddMatch(id + 50 * n, l + 2, l, matches);
-                    }
-                    else if (s[0] == ']') AddMatch(id + 24 * n, l + 1, l, matches);
-                    else if (s[0] == '\'') AddMatch(id + 36 * n, l + 1, l, matches);
-                    else if (s[0] == ':') AddMatch(id + 51 * n, l + 1, l, matches);
-                    else if (s[0] == '(') AddMatch(id + 57 * n, l + 1, l, matches);
-                    else if (s[0] == '=')
-                    {
-                        if (s[1] == '"') AddMatch(id + 70 * n, l + 2, l, matches);
-                        else if (s[1] == '\'') AddMatch(id + 86 * n, l + 2, l, matches);
-                    }
-                    else if (s[0] == 'a')
-                    {
-                        if (s[1] == 'l' && s[2] == ' ') AddMatch(id + 84 * n, l + 3, l, matches);
-                    }
-                    else if (s[0] == 'e')
-                    {
-                        if (s[1] == 'd') { if (s[2] == ' ') AddMatch(id + 53 * n, l + 3, l, matches); }
-                        else if (s[1] == 'r') { if (s[2] == ' ') AddMatch(id + 82 * n, l + 3, l, matches); }
-                        else if (s[1] == 's') { if (s[2] == 't' && s[3] == ' ') AddMatch(id + 95 * n, l + 4, l, matches); }
-                    }
-                    else if (s[0] == 'f')
-                    {
-                        if (s[1] == 'u' && s[2] == 'l' && s[3] == ' ') AddMatch(id + 90 * n, l + 4, l, matches);
-                    }
-                    else if (s[0] == 'i')
-                    {
-                        if (s[1] == 'v') { if (s[2] == 'e' && s[3] == ' ') AddMatch(id + 92 * n, l + 4, l, matches); }
-                        else if (s[1] == 'z') { if (s[2] == 'e' && s[3] == ' ') AddMatch(id + 100 * n, l + 4, l, matches); }
-                    }
-                    else if (s[0] == 'l')
-                    {
-                        if (s[1] == 'e') { if (s[2] == 's' && s[3] == 's' && s[4] == ' ') AddMatch(id + 93 * n, l + 5, l, matches); }
-                        else if (s[1] == 'y') { if (s[2] == ' ') AddMatch(id + 61 * n, l + 3, l, matches); }
-                    }
-                    else if (s[0] == 'o')
-                    {
-                        if (s[1] == 'u' && s[2] == 's' && s[3] == ' ') AddMatch(id + 106 * n, l + 4, l, matches);
-                    }
+                    IdentitySuffixes(data.Slice(l), id, n, l, matches);
                 }
                 else
                 {
@@ -421,30 +456,7 @@ internal static class StaticDictionaryMatcher
                     AddMatch(id + (isAllCaps ? 44 : 9) * n, l, l, matches);
                     hasFoundMatch = true;
                     if (l + 1 >= maxLength) continue;
-                    ReadOnlySpan<byte> s = data.Slice(l);
-                    if (s[0] == ' ') AddMatch(id + (isAllCaps ? 68 : 4) * n, l + 1, l, matches);
-                    else if (s[0] == '"')
-                    {
-                        AddMatch(id + (isAllCaps ? 87 : 66) * n, l + 1, l, matches);
-                        if (s[1] == '>') AddMatch(id + (isAllCaps ? 97 : 69) * n, l + 2, l, matches);
-                    }
-                    else if (s[0] == '.')
-                    {
-                        AddMatch(id + (isAllCaps ? 101 : 79) * n, l + 1, l, matches);
-                        if (s[1] == ' ') AddMatch(id + (isAllCaps ? 114 : 88) * n, l + 2, l, matches);
-                    }
-                    else if (s[0] == ',')
-                    {
-                        AddMatch(id + (isAllCaps ? 112 : 99) * n, l + 1, l, matches);
-                        if (s[1] == ' ') AddMatch(id + (isAllCaps ? 107 : 58) * n, l + 2, l, matches);
-                    }
-                    else if (s[0] == '\'') AddMatch(id + (isAllCaps ? 94 : 74) * n, l + 1, l, matches);
-                    else if (s[0] == '(') AddMatch(id + (isAllCaps ? 113 : 78) * n, l + 1, l, matches);
-                    else if (s[0] == '=')
-                    {
-                        if (s[1] == '"') AddMatch(id + (isAllCaps ? 105 : 104) * n, l + 2, l, matches);
-                        else if (s[1] == '\'') AddMatch(id + (isAllCaps ? 116 : 108) * n, l + 2, l, matches);
-                    }
+                    UppercaseSuffixes(data.Slice(l), id, n, l, isAllCaps, matches);
                 }
             }
         }
