@@ -84,10 +84,12 @@ internal sealed class BinaryTreeHasher
 
     /// <summary>Number of equal bytes at the two buffer indexes, at most <paramref name="limit"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static int MatchLength(byte[] data, int a, int b, int limit)
+    public static int MatchLength(byte[] data, int a, int b, int limit) => MatchLength(ref MemoryMarshal.GetReference(data.AsSpan()), a, b, limit);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static int MatchLength(ref byte pa, int a, int b, int limit)
     {
         int matched = 0;
-        ref byte pa = ref MemoryMarshal.GetReference(data.AsSpan());
         while (limit >= 8)
         {
             ulong x = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref pa, (nuint)(uint)(a + matched)));
@@ -264,8 +266,9 @@ internal sealed class ZopfliParser
     private const int ProbeRecordStride = 1 + 3 * Constants.NumDistanceShortCodes;
     private readonly int[] _probeRecords = new int[8 * ProbeRecordStride];
 
-    private static readonly int[] DistanceCacheIndex = { 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1 };
-    private static readonly int[] DistanceCacheOffset = { 0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3 };
+    // Constant data, so the probe loop indexes them at fixed addresses instead of loading array references.
+    private static ReadOnlySpan<byte> DistanceCacheIndex => new byte[] { 0, 1, 2, 3, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1 };
+    private static ReadOnlySpan<sbyte> DistanceCacheOffset => new sbyte[] { 0, 0, 0, 0, -1, 1, -2, 2, -3, 3, -1, 1, -2, 2, -3, 3 };
 
     /// <summary>Path node: copy length (low 25 bits) and length-code modifier, distance, short code (high 5 bits) and insert length, and a union of cost / next / shortcut.</summary>
     private struct Node
@@ -948,7 +951,7 @@ internal sealed class ZopfliParser
                     long prevPos = curPos - backward;
                     int prevIdx = (int)(prevPos - bufBase);
                     if (Unsafe.Add(ref cur, (nuint)(uint)bestLen) != Unsafe.Add(ref bufRef, (nuint)(uint)(prevIdx + bestLen))) continue;
-                    int len = BinaryTreeHasher.MatchLength(buf, prevIdx, curIdx, maxLen);
+                    int len = BinaryTreeHasher.MatchLength(ref bufRef, prevIdx, curIdx, maxLen);
                     if (prevPos < 0) len = Math.Min(len, (int)-prevPos);   // prefix-dictionary bytes end at position 0
                     if (len > bestLen)
                     {
@@ -967,15 +970,17 @@ internal sealed class ZopfliParser
             if (k >= 2) continue;
             {
                 int len = minLen;
+                ref BackwardMatch matches = ref Unsafe.Add(ref MemoryMarshal.GetReference(_matches.AsSpan()), matchPos);
+                ref float costDistRef = ref MemoryMarshal.GetReference(costDist.AsSpan());
                 for (j = 0; j < numMatches; ++j)
                 {
-                    BackwardMatch match = _matches[matchPos + j];
+                    BackwardMatch match = Unsafe.Add(ref matches, (nuint)(uint)j);
                     int dist = match.Distance;
                     bool isDictionaryMatch = dist > dictionaryStart;
                     int distCode = dist + Constants.NumDistanceShortCodes - 1;
                     int distSymbol = DistanceSymbol(distCode);
                     int distNumExtra = distSymbol >> 10;
-                    float distCost = baseCost + distNumExtra + _costDist[distSymbol & 0x3FF];
+                    float distCost = baseCost + distNumExtra + Unsafe.Add(ref costDistRef, (nuint)(uint)(distSymbol & 0x3FF));
                     int maxMatchLen = match.Length;
                     if (len < maxMatchLen && (isDictionaryMatch || maxMatchLen > _maxZopfliLen)) len = maxMatchLen;
                     for (; len <= maxMatchLen; ++len)
