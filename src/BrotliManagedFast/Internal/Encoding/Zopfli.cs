@@ -322,6 +322,9 @@ internal sealed class ZopfliParser
 
         public ref PosData Get(int k) => ref At(k - Idx);
 
+        /// <summary>The ring itself: entry k is at (k - <see cref="Idx"/>) &amp; 7.</summary>
+        public ref PosData Ring => ref MemoryMarshal.GetReference(_q.AsSpan());
+
         public void Push(in PosData posdata)
         {
             int offset = ~Idx++ & 7;
@@ -902,24 +905,32 @@ internal sealed class ZopfliParser
             minLen = ComputeMinimumCopyLength(minCost, numBytes, pos);
         }
         int queueSize = queue.Size;
-        for (int k = 0; k < _maxCandidates && k < queueSize; ++k)
+        // Everything the start positions share is read once: the loop's stores go through refs, so the JIT would
+        // otherwise reload the queue and the tables for every start.
+        ref PosData ring = ref queue.Ring;
+        int queueIdx = queue.Idx;
+        float literalCostsToPos = LiteralCosts(0, pos);
+        ref float copyCost = ref MemoryMarshal.GetReference(_copyCost.AsSpan());
+        ref float copyCostLast = ref MemoryMarshal.GetReference(_copyCostLast.AsSpan());
+        ref byte copyCode = ref MemoryMarshal.GetReference(CopyCodeTable.AsSpan());
+        ref Node nodeAtPos = ref Unsafe.Add(ref MemoryMarshal.GetReference(_nodes.AsSpan()), pos);
+        int maxCandidates = _maxCandidates;
+        for (int k = 0; k < maxCandidates && k < queueSize; ++k)
         {
-            ref PosData posdata = ref queue.Get(k);
+            ref PosData posdata = ref Unsafe.Add(ref ring, (nuint)(uint)((k - queueIdx) & 7));
             int start = posdata.Pos;
             int inscode = InsertCode(pos - start);
             float startCostDiff = posdata.CostDiff;
-            float baseCost = startCostDiff + InsertExtraTable[inscode] + LiteralCosts(0, pos);
-            ref float copyCostRow = ref Unsafe.Add(ref MemoryMarshal.GetReference(_copyCost.AsSpan()), inscode * 24);
-            ref float copyCostLastRow = ref Unsafe.Add(ref MemoryMarshal.GetReference(_copyCostLast.AsSpan()), inscode * 24);
-            ref byte copyCode = ref MemoryMarshal.GetReference(CopyCodeTable.AsSpan());
-            ref Node nodeAtPos = ref Unsafe.Add(ref MemoryMarshal.GetReference(_nodes.AsSpan()), pos);
+            float baseCost = startCostDiff + InsertExtraTable[inscode] + literalCostsToPos;
+            ref float copyCostRow = ref Unsafe.Add(ref copyCost, inscode * 24);
+            ref float copyCostLastRow = ref Unsafe.Add(ref copyCostLast, inscode * 24);
             int j = 0;
             // The short-code probes depend only on the start's four cached distances, and starts inside one literal
             // run share them: a start whose cache an earlier one had replays that one's matches at its own cost.
             int same = -1;
             for (int q = 0; q < k; q++)
             {
-                ref PosData other = ref queue.Get(q);
+                ref PosData other = ref Unsafe.Add(ref ring, (nuint)(uint)((q - queueIdx) & 7));
                 if (other.Cache0 == posdata.Cache0 && other.Cache1 == posdata.Cache1 && other.Cache2 == posdata.Cache2 && other.Cache3 == posdata.Cache3)
                 {
                     same = q;
