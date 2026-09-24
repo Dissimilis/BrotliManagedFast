@@ -1488,17 +1488,17 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         if (_concatenable) return ShortCodeConcatenable(distance);
         // The reference's ComputeDistanceCode: the last two distances exactly, then within three of either, then
         // the older two. Two range tests replace twelve comparisons.
-        int[] c = _distCache;
-        int c0 = c[0];
-        int c1 = c[1];
+        ref int c = ref MemoryMarshal.GetReference(_distCache.AsSpan());
+        int c0 = c;
+        int c1 = Unsafe.Add(ref c, 1);
         if (distance == c0) return 0;
         if (distance == c1) return 1;
         uint offset0 = (uint)(distance + 3 - c0);
         if (offset0 < 7) return (int)((0x9750468u >> (int)(4 * offset0)) & 0xF);
         uint offset1 = (uint)(distance + 3 - c1);
         if (offset1 < 7) return (int)((0xFDB1ACEu >> (int)(4 * offset1)) & 0xF);
-        if (distance == c[2]) return 2;
-        if (distance == c[3]) return 3;
+        if (distance == Unsafe.Add(ref c, 2)) return 2;
+        if (distance == Unsafe.Add(ref c, 3)) return 3;
         return -1;
     }
 
@@ -1526,10 +1526,12 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
 
     private void PushDistance(int distance)
     {
-        _distCache[3] = _distCache[2];
-        _distCache[2] = _distCache[1];
-        _distCache[1] = _distCache[0];
-        _distCache[0] = distance;
+        // The cache always holds four entries.
+        ref int c = ref MemoryMarshal.GetReference(_distCache.AsSpan());
+        Unsafe.Add(ref c, 3) = Unsafe.Add(ref c, 2);
+        Unsafe.Add(ref c, 2) = Unsafe.Add(ref c, 1);
+        Unsafe.Add(ref c, 1) = c;
+        c = distance;
         _distPushed++;
         if (_numDistCandidates != 0) PrepareDistanceCandidates();
     }
