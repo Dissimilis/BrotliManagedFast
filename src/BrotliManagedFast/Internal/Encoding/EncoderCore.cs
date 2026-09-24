@@ -864,6 +864,46 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         return BitConverter.IsLittleEndian ? v : BinaryPrimitives.ReverseEndianness(v);
     }
 
+    /// <summary>
+    /// Indexes positions [<paramref name="from"/>, <paramref name="to"/>), all with a whole key before the block end.
+    /// Out of line and with the tables in locals: inlined, it reloaded every table from the encoder on each key, and
+    /// on Arm that was a sixth of a quality 5 parse.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void InsertRange<THash>(long from, long to) where THash : struct, IBucketHash
+    {
+        ref byte buf = ref MemoryMarshal.GetReference(_buf.AsSpan());
+        ref int buckets = ref MemoryMarshal.GetReference(_buckets.AsSpan());
+        ref ushort bucketNum = ref MemoryMarshal.GetReference(_bucketNum.AsSpan());
+        ref byte tags = ref MemoryMarshal.GetReference(_tags.AsSpan());
+        int shift = _hashShift, slotBits = _slotBits, slotMask = _slotMask, tagBase = _tagBase;
+        int i = Index(from);
+        for (long p = from; p < to; p++, i++)
+        {
+            uint key = KeyAt<THash>(ref buf, i);
+            int h = (int)(key >> shift);
+            ushort n = Unsafe.Add(ref bucketNum, (nuint)(uint)h);
+            int slot = (h << slotBits) + (n & slotMask);
+            Unsafe.Add(ref buckets, (nuint)(uint)slot) = (int)p;
+            if (default(THash).TagSlots != 0) Unsafe.Add(ref tags, (nuint)(uint)(tagBase + slot)) = (byte)(key >> (shift - 8));
+            Unsafe.Add(ref bucketNum, (nuint)(uint)h) = (ushort)(n + 1);
+        }
+    }
+
+    /// <summary><see cref="BucketKey"/> from a buffer reference the caller holds.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint KeyAt<THash>(ref byte buf, int i) where THash : struct, IBucketHash
+    {
+        uint w = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref buf, (nuint)(uint)i));
+        if (!BitConverter.IsLittleEndian) w = BinaryPrimitives.ReverseEndianness(w);
+        if (default(THash).FiveBytes)
+        {
+            ulong w5 = w | ((ulong)Unsafe.Add(ref buf, (nuint)(uint)(i + 4)) << 32);
+            return (uint)(((w5 << 24) * GreedyHashMul) >> 32);
+        }
+        return w * 0x1E35A7BDu;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void InsertBucket<THash>(uint key, long vpos) where THash : struct, IBucketHash
     {
@@ -1629,12 +1669,8 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             applyRandom = pos + 2 * len + spree;
             AddCommand(Index(insertStart), (int)(pos - insertStart), len, dist, lenCode);
             // Hash the covered positions so later repeats of the match are found (bounded for long matches).
-            int limit = Math.Min(len, nice);
-            for (int k = 1; k < limit; k++)
-            {
-                long p = pos + k;
-                if (p + keyLength <= end) InsertBucket<THash>(BucketKey<THash>(Index(p)), p);
-            }
+            long insertEnd = Math.Min(pos + Math.Min(len, nice), end - keyLength + 1);
+            if (pos + 1 < insertEnd) InsertRange<THash>(pos + 1, insertEnd);
             pos += len;
             insertStart = pos;
         }
