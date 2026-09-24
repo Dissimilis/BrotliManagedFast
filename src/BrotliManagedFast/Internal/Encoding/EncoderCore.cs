@@ -111,17 +111,6 @@ internal struct BucketHash4 : IBucketHash
     public bool SvePrefetch => false;
 }
 
-/// <summary>
-/// Four-byte keys in buckets of 256 slots on an Arm core with SVE, prefetching each bucket with SVE's PRFB: a 1 MB DLL
-/// encodes 7 percent faster at quality 9. Shallower buckets and text stay in cache, and lost 2 to 5 percent to it.
-/// </summary>
-internal struct BucketHash4Deep : IBucketHash
-{
-    public bool FiveBytes => false;
-    public int TagSlots => 0;
-    public bool SvePrefetch => true;
-}
-
 internal struct BucketHash4Tag16 : IBucketHash
 {
     public bool FiveBytes => false;
@@ -151,13 +140,14 @@ internal struct BucketHash5 : IBucketHash
 }
 
 /// <summary>
-/// Five-byte keys on an Arm core with SVE, prefetching each bucket with SVE's PRFB: text encodes 3 to 4 percent faster
-/// at qualities 5 to 9 on Graviton4, whose 2 MB second-level cache holds none of these tables whole.
+/// Key type <typeparamref name="T"/> prefetching each bucket (and its tags) with SVE's PRFB, for Arm cores with SVE:
+/// Graviton4's 2 MB second-level cache holds none of the bucket tables whole. A type of its own, so the other
+/// instantiations never contain the prefetch: added to them, it cost a map tile 3 percent.
 /// </summary>
-internal struct BucketHash5Sve : IBucketHash
+internal struct SvePrefetching<T> : IBucketHash where T : struct, IBucketHash
 {
-    public bool FiveBytes => true;
-    public int TagSlots => 0;
+    public bool FiveBytes => default(T).FiveBytes;
+    public int TagSlots => default(T).TagSlots;
     public bool SvePrefetch => true;
 }
 
@@ -1235,10 +1225,17 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 }
             }
         }
-        // On Arm, SVE's prefetch, in its own instantiation (see BucketHash4Deep).
+        // On Arm, SVE's prefetch, in instantiations of their own (see SvePrefetching).
         if (default(THash).SvePrefetch && keyed)
         {
-            unsafe { Prefetch.L1(Unsafe.AsPointer(ref Unsafe.Add(ref MemoryMarshal.GetReference(_buckets.AsSpan()), (nuint)(uint)(h << _slotBits)))); }
+            unsafe
+            {
+                Prefetch.L1(Unsafe.AsPointer(ref Unsafe.Add(ref MemoryMarshal.GetReference(_buckets.AsSpan()), (nuint)(uint)(h << _slotBits))));
+                if (default(THash).TagSlots != 0)
+                {
+                    Prefetch.L1(Unsafe.AsPointer(ref Unsafe.Add(ref MemoryMarshal.GetReference(_tags.AsSpan()), (nuint)(uint)(_tagBase + (h << _slotBits)))));
+                }
+            }
         }
         long minCand = vpos - _maxBackward;
         ref byte bufRef0 = ref MemoryMarshal.GetReference(buf.AsSpan());
@@ -2077,16 +2074,16 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         if (_q.UseBuckets)
         {
             if (!_bucketHashChosen) ChooseBucketHash(start, length);
-            if (_bucketHashFive)
+            if (Prefetch.IsSve)
             {
-                if (Prefetch.IsSve) FindCommands<BucketHash5Sve>(end);
-                else FindCommands<BucketHash5>(end);
+                if (_bucketHashFive) FindCommands<SvePrefetching<BucketHash5>>(end);
+                else if (_tags.Length == 0) FindCommands<SvePrefetching<BucketHash4>>(end);
+                else if (_slotBits == 4) FindCommands<SvePrefetching<BucketHash4Tag16>>(end);
+                else if (_slotBits == 5) FindCommands<SvePrefetching<BucketHash4Tag32>>(end);
+                else FindCommands<SvePrefetching<BucketHash4Tag64>>(end);
             }
-            else if (_tags.Length == 0)
-            {
-                if (_slotBits >= 8 && Prefetch.IsSve) FindCommands<BucketHash4Deep>(end);
-                else FindCommands<BucketHash4>(end);
-            }
+            else if (_bucketHashFive) FindCommands<BucketHash5>(end);
+            else if (_tags.Length == 0) FindCommands<BucketHash4>(end);
             else if (_slotBits == 4) FindCommands<BucketHash4Tag16>(end);
             else if (_slotBits == 5) FindCommands<BucketHash4Tag32>(end);
             else FindCommands<BucketHash4Tag64>(end);
