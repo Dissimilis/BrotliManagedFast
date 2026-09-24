@@ -194,37 +194,61 @@ internal static class StaticDictionaryMatcher
         if (match < matches[len]) matches[len] = match;
     }
 
-    private static int MatchLength(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b, int limit)
+    /// <summary>
+    /// Length of the common prefix of <paramref name="a"/> and <paramref name="b"/>, at most <paramref name="limit"/>
+    /// bytes, both readable that far; eight bytes a step, as the reference's FindMatchLengthWithLimit.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int MatchLength(ref byte a, ref byte b, int limit)
     {
         int i = 0;
-        while (i < limit && a[i] == b[i]) i++;
+        for (; i + 8 <= limit; i += 8)
+        {
+            ulong diff = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref a, (nuint)(uint)i)) ^ Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref b, (nuint)(uint)i));
+            if (diff != 0)
+            {
+                if (!BitConverter.IsLittleEndian) diff = BinaryPrimitives.ReverseEndianness(diff);
+#if NETSTANDARD2_0
+                int tz = 0;
+                while ((diff & 1) == 0) { diff >>= 1; tz++; }
+                return i + (tz >> 3);
+#else
+                return i + (System.Numerics.BitOperations.TrailingZeroCount(diff) >> 3);
+#endif
+            }
+        }
+        while (i < limit && Unsafe.Add(ref a, (nuint)(uint)i) == Unsafe.Add(ref b, (nuint)(uint)i)) i++;
         return i;
     }
 
-    private static int DictMatchLength(ReadOnlySpan<byte> data, int id, int len, int maxlen)
-    {
-        int offset = Offsets[len] + len * id;
-        return MatchLength(Data.AsSpan(offset, len), data, Math.Min(len, maxlen));
-    }
+    /// <summary>The dictionary word <paramref name="id"/> of length <paramref name="len"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ref byte Word(int len, int id) =>
+        ref Unsafe.Add(ref MemoryMarshal.GetReference(Data.AsSpan()), (nuint)(uint)(Unsafe.Add(ref MemoryMarshal.GetReference(Offsets.AsSpan()), (nuint)(uint)len) + len * id));
+
+    private static int DictMatchLength(ReadOnlySpan<byte> data, int id, int len, int maxlen) =>
+        MatchLength(ref Word(len, id), ref MemoryMarshal.GetReference(data), Math.Min(len, maxlen));
 
     private static bool IsMatch(DictWord w, ReadOnlySpan<byte> data, int maxLength)
     {
         int len = w.Len;
         if (len > maxLength) return false;
-        int offset = Offsets[len] + len * w.Idx;
-        ReadOnlySpan<byte> dict = Data.AsSpan(offset, len);
-        if (w.Transform == TransformIdentity) return dict.SequenceEqual(data.Slice(0, len));
+        ref byte word = ref Word(len, w.Idx);
+        ref byte input = ref MemoryMarshal.GetReference(data);
+        if (w.Transform == TransformIdentity) return MatchLength(ref word, ref input, len) == len;
         if (w.Transform == TransformUppercaseFirst)
         {
-            return dict[0] >= 'a' && dict[0] <= 'z' && (dict[0] ^ 32) == data[0] && dict.Slice(1).SequenceEqual(data.Slice(1, len - 1));
+            return word >= 'a' && word <= 'z' && (word ^ 32) == input && MatchLength(ref Unsafe.Add(ref word, 1), ref Unsafe.Add(ref input, 1), len - 1) == len - 1;
         }
         for (int i = 0; i < len; ++i)
         {
-            if (dict[i] >= 'a' && dict[i] <= 'z')
+            int d = Unsafe.Add(ref word, (nuint)(uint)i);
+            int c = Unsafe.Add(ref input, (nuint)(uint)i);
+            if (d >= 'a' && d <= 'z')
             {
-                if ((dict[i] ^ 32) != data[i]) return false;
+                if ((d ^ 32) != c) return false;
             }
-            else if (dict[i] != data[i])
+            else if (d != c)
             {
                 return false;
             }
