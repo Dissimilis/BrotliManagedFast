@@ -386,7 +386,8 @@ internal sealed class ZopfliParser
     private readonly int _passes;
     /// <summary>How far back the direct scan for two- and three-byte matches looks: 64 at quality 11, 16 below (the reference's).</summary>
     private readonly int _shortMatchMaxBackward;
-    private readonly uint[] _dictMatches = new uint[StaticDictionaryMatcher.MaxMatchLength + 1];
+    /// <summary>Static-dictionary matches by length; every entry is <see cref="StaticDictionaryMatcher.InvalidMatch"/> between searches.</summary>
+    private readonly uint[] _dictMatches = EmptyDictMatches();
     // Bytes before the stream that the decoder can address (prefix dictionary); static words lie beyond window + prefix.
     private int _prefixLength;
     private bool _useDictionary;
@@ -1075,8 +1076,7 @@ internal sealed class ZopfliParser
         // No dictionary word is longer than 37 bytes after transforms, so a longer match already found wins.
         if (minLength > maxlen) return 0;
         uint[] dm = _dictMatches;
-        // Only the lengths that are read need clearing; writes outside the range land on stale entries.
-        for (int i = minLength; i <= maxlen; i++) dm[i] = StaticDictionaryMatcher.InvalidMatch;
+        // A search that finds nothing writes nothing, so only one that found something has to be cleared after it.
         if (!StaticDictionaryMatcher.FindAllMatches(buf.AsSpan(idx), minLength, maxLength, dm)) return 0;
         int count = 0;
         for (int l = minLength; l <= maxlen; ++l)
@@ -1093,7 +1093,15 @@ internal sealed class ZopfliParser
                 }
             }
         }
+        dm.AsSpan().Fill(StaticDictionaryMatcher.InvalidMatch);
         return count;
+    }
+
+    private static uint[] EmptyDictMatches()
+    {
+        uint[] dm = new uint[StaticDictionaryMatcher.MaxMatchLength + 1];
+        dm.AsSpan().Fill(StaticDictionaryMatcher.InvalidMatch);
+        return dm;
     }
 
     /// <summary>Walks the shortest path into <see cref="_cmds"/> and updates the distance cache; returns the trailing insert length.</summary>
