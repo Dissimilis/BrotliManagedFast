@@ -1844,33 +1844,35 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 if (len < maxLen) cmp = Unsafe.Add(ref bufRef, (nuint)(uint)(idx + len));
             }
         }
-        // 3. The prefix dictionary, when nothing was found (cold).
-        if (bestScore == MinScore && haveDict) QuickDictionary(key, idx, bestLen, cmp, maxLen, vpos, out outLen, out outDist, out outScore);
+        // 3. The prefix dictionary, when nothing was found (cold). The match comes back packed: out arguments to a
+        //    call would keep the caller's length, distance and score in memory for the whole parse.
+        if (bestScore == MinScore && haveDict)
+        {
+            long found = QuickDictionary(key, idx, bestLen, cmp, maxLen, vpos);
+            if (found != 0)
+            {
+                outLen = (int)found;
+                outDist = (int)(found >> 32);
+                outScore = Score(outLen, outDist);
+            }
+        }
         Unsafe.Add(ref head, (nuint)(uint)storeSlot) = (int)vpos;
     }
 
+    /// <summary>The prefix dictionary's match as length | distance &lt;&lt; 32, or zero.</summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private void QuickDictionary(int key, int idx, int bestLen, byte cmp, int maxLen, long vpos, out int outLen, out int outDist, out int outScore)
+    private long QuickDictionary(int key, int idx, int bestLen, byte cmp, int maxLen, long vpos)
     {
-        outLen = 0;
-        outDist = 0;
-        outScore = MinScore;
         int dc = _dictHead[key];
-        if (dc == int.MinValue || Index(dc) < 0) return;
+        if (dc == int.MinValue || Index(dc) < 0) return 0;
         int ci = Index(dc);
         maxLen = Math.Min(maxLen, -dc);   // a dictionary match cannot run past the dictionary
-        if (bestLen >= maxLen || _buf[ci + bestLen] != cmp) return;
+        if (bestLen >= maxLen || _buf[ci + bestLen] != cmp) return 0;
         int len = CommonLength(ci, idx, maxLen);
-        if (len < MinMatch) return;
+        if (len < MinMatch) return 0;
         int distance = DistanceFor(vpos, dc);
-        if (distance <= 0 || distance > _maxCodableDistance) return;
-        int score = Score(len, distance);
-        if (score > MinScore)
-        {
-            outLen = len;
-            outDist = distance;
-            outScore = score;
-        }
+        if (distance <= 0 || distance > _maxCodableDistance) return 0;
+        return Score(len, distance) > MinScore ? (uint)len | ((long)distance << 32) : 0;
     }
 
     // ------------------------------------------------------------------ metablock emission
