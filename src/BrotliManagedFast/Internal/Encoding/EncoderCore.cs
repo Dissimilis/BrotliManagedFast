@@ -1157,21 +1157,16 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
 #if NET7_0_OR_GREATER
         // The bucket line is touched only after the cached-distance probes below. At the deep
         // geometry the table is far larger than cache, so start the fetch now and let the probe
-        // work overlap the miss.
+        // work overlap the miss. No pinning: a hint may point at an array the collector has just moved, and a pinned
+        // local, even in dead code, costs this parser: it holds more locals than the JIT tracks.
         if (_prefetchBuckets && keyed && System.Runtime.Intrinsics.X86.Sse.IsSupported)
         {
             unsafe
             {
-                fixed (int* bp = &_buckets[h << _slotBits])
-                {
-                    System.Runtime.Intrinsics.X86.Sse.Prefetch0(bp);
-                }
+                System.Runtime.Intrinsics.X86.Sse.Prefetch0(Unsafe.AsPointer(ref Unsafe.Add(ref MemoryMarshal.GetReference(_buckets.AsSpan()), (nuint)(uint)(h << _slotBits))));
                 if (default(THash).TagSlots != 0)
                 {
-                    fixed (byte* tp = &_tags[_tagBase + (h << _slotBits)])
-                    {
-                        System.Runtime.Intrinsics.X86.Sse.Prefetch0(tp);
-                    }
+                    System.Runtime.Intrinsics.X86.Sse.Prefetch0(Unsafe.AsPointer(ref Unsafe.Add(ref MemoryMarshal.GetReference(_tags.AsSpan()), (nuint)(uint)(_tagBase + (h << _slotBits)))));
                 }
             }
         }
