@@ -33,27 +33,21 @@ internal static class StaticDictionaryMatcher
     private static readonly byte[] Data = StaticDictionary.Data.ToArray();
     private static readonly byte[] SizeBits = StaticDictionary.SizeBitsByLength.ToArray();
     private static readonly int[] Offsets = StaticDictionary.OffsetsByLength.ToArray();
-    private static readonly object Gate = new();
-    private static ushort[]? s_buckets;
-    private static DictWord[]? s_words;
+
+    /// <summary>The lookup table, built on first use (type initialisation makes that thread-safe, with no lock on the search path).</summary>
+    private static class Lut
+    {
+        public static readonly ushort[] Buckets;
+        public static readonly DictWord[] Words;
+
+        static Lut() => Build(out Buckets, out Words);
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint Hash15(ReadOnlySpan<byte> data)
     {
         uint h = BinaryPrimitives.ReadUInt32LittleEndian(data) * HashMul32;
         return h >> (32 - 15);
-    }
-
-    private static void EnsureTables()
-    {
-        if (s_words != null) return;
-        lock (Gate)
-        {
-            if (s_words != null) return;
-            Build(out ushort[] buckets, out DictWord[] words);
-            s_buckets = buckets;
-            s_words = words;
-        }
     }
 
     /// <summary>Builds the bucket table: identity entries for every word, then UppercaseFirst and UppercaseAll entries whose transformed form is not itself a word.</summary>
@@ -264,9 +258,8 @@ internal static class StaticDictionaryMatcher
     /// </summary>
     public static bool FindAllMatches(ReadOnlySpan<byte> data, int minLength, int maxLength, Span<uint> matches)
     {
-        EnsureTables();
-        ushort[] buckets = s_buckets!;
-        DictWord[] words = s_words!;
+        ushort[] buckets = Lut.Buckets;
+        DictWord[] words = Lut.Words;
         bool hasFoundMatch = false;
         {
             int offset = buckets[Hash15(data)];
