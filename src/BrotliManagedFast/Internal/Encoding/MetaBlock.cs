@@ -7,6 +7,9 @@ using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using System.Runtime.Intrinsics.X86;
 #endif
+#if NET9_0_OR_GREATER
+using System.Runtime.Intrinsics.Arm;
+#endif
 
 namespace BrotliManagedFast.Internal;
 
@@ -573,6 +576,13 @@ internal static class BlockSplitter
         }
         else
 #endif
+#if NET9_0_OR_GREATER
+        if (SveFindBlocksLanes != 0 && numHistograms >= 16)
+        {
+            FindBlocksSve(data, length, blockSwitchBitcost, numHistograms, insertCost, cost, switchSignal, blockId, bitmapLen);
+        }
+        else
+#endif
         {
             ref double costRef = ref MemoryMarshal.GetReference(cost.AsSpan());
             ref double icRef = ref MemoryMarshal.GetReference(insertCost.AsSpan());
@@ -630,6 +640,104 @@ internal static class BlockSplitter
         }
         return numBlocks;
     }
+
+#if NET9_0_OR_GREATER
+#pragma warning disable SYSLIB5003 // Sve is marked experimental in .NET 10.
+    /// <summary>
+    /// Doubles per SVE vector when <see cref="FindBlocksSve"/> can run: 2, 4 or 8, so that one vector's switch
+    /// signals fall in one byte of the bitmap. Zero without SVE or at other vector lengths.
+    /// </summary>
+    private static readonly int SveFindBlocksLanes = Sve.IsSupported && Sve.Count64BitElements() is 2 or 4 or 8 ? (int)Sve.Count64BitElements() : 0;
+
+    /// <summary>
+    /// The two inner loops of <see cref="FindBlocks"/> a vector of histograms at a time, with SVE (the Arm counterpart
+    /// of <see cref="FindBlocksAvx2"/>): the costs' minimum is found by compare into a predicate, a break before its
+    /// first active lane and a count of the lanes left, and the switch signals by OR-ing each selected lane's bit.
+    /// Run from 16 histograms: with two doubles per vector (Graviton4) the reductions cost more than they save below
+    /// that, and on text at 8 the scalar loops were 2 percent faster.
+    /// </summary>
+    private static unsafe void FindBlocksSve(ushort[] data, int length, double blockSwitchBitcost, int numHistograms,
+        double[] insertCost, double[] cost, byte[] switchSignal, byte[] blockId, int bitmapLen)
+    {
+        int vl = SveFindBlocksLanes;
+        int vecEnd = numHistograms - numHistograms % vl;
+        Vector<double> all = Sve.CreateTrueMaskDouble();
+        Vector<ulong> allLanes = Sve.CreateTrueMaskUInt64();
+        // Lane i holds 1 << i.
+        ulong* laneBitValues = stackalloc ulong[8] { 1, 2, 4, 8, 16, 32, 64, 128 };
+        Vector<ulong> laneBits = Sve.LoadVector(allLanes, laneBitValues);
+        fixed (double* costP = cost)
+        fixed (double* icBase = insertCost)
+        fixed (byte* sigBase = switchSignal)
+        {
+            for (int byteIx = 0; byteIx < length; ++byteIx)
+            {
+                byte* sig = sigBase + byteIx * bitmapLen;
+                double* ic = icBase + data[byteIx] * numHistograms;
+                var vmin = new Vector<double>(1e99);
+                for (int k = 0; k < vecEnd; k += vl)
+                {
+                    Vector<double> c = Sve.Add(Sve.LoadVector(all, costP + k), Sve.LoadVector(all, ic + k));
+                    Sve.StoreAndZip(all, costP + k, c);
+                    vmin = Sve.Min(vmin, c);
+                }
+                double minCost = Sve.MinAcross(vmin)[0];
+                for (int k = vecEnd; k < numHistograms; ++k)
+                {
+                    double c = costP[k] + ic[k];
+                    costP[k] = c;
+                    if (c < minCost) minCost = c;
+                }
+                // First histogram at the minimum (the scalar rule).
+                int best = -1;
+                var vminAll = new Vector<double>(minCost);
+                for (int k = 0; k < vecEnd; k += vl)
+                {
+                    Vector<ulong> eq = Vector.AsVectorUInt64(Sve.CompareEqual(Sve.LoadVector(all, costP + k), vminAll));
+                    if (Sve.TestAnyTrue(allLanes, eq))
+                    {
+                        best = k + (int)Sve.GetActiveElementCount(allLanes, Sve.CreateBreakBeforeMask(allLanes, eq));
+                        break;
+                    }
+                }
+                if (best < 0)
+                {
+                    for (int k = vecEnd; k < numHistograms; ++k)
+                    {
+                        if (costP[k] == minCost) { best = k; break; }
+                    }
+                }
+                blockId[byteIx] = (byte)best;
+                double blockSwitchCost = blockSwitchBitcost;
+                if (byteIx < 2000) blockSwitchCost *= 0.77 + 0.07 / 2000 * byteIx;
+                var vsw = new Vector<double>(blockSwitchCost);
+                for (int k = 0; k < vecEnd; k += vl)
+                {
+                    Vector<double> c = Sve.Subtract(Sve.LoadVector(all, costP + k), vminAll);
+                    Vector<ulong> over = Vector.AsVectorUInt64(Sve.CompareGreaterThanOrEqual(c, vsw));
+                    if (Sve.TestAnyTrue(allLanes, over))
+                    {
+                        c = Sve.Min(c, vsw);
+                        ulong bits = Sve.OrAcross(Sve.ConditionalSelect(over, laneBits, Vector<ulong>.Zero))[0];
+                        sig[k >> 3] |= (byte)(bits << (k & 7));
+                    }
+                    Sve.StoreAndZip(all, costP + k, c);
+                }
+                for (int k = vecEnd; k < numHistograms; ++k)
+                {
+                    double c = costP[k] - minCost;
+                    if (c >= blockSwitchCost)
+                    {
+                        c = blockSwitchCost;
+                        sig[k >> 3] |= (byte)(1u << (k & 7));
+                    }
+                    costP[k] = c;
+                }
+            }
+        }
+    }
+#pragma warning restore SYSLIB5003
+#endif
 
 #if NET7_0_OR_GREATER
     /// <summary>The two inner loops of <see cref="FindBlocks"/> four histograms at a time; requires numHistograms &gt;= 8.</summary>
