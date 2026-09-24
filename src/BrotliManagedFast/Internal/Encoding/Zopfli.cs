@@ -134,18 +134,21 @@ internal sealed class BinaryTreeHasher
         ref int forest = ref MemoryMarshal.GetReference(_forest.AsSpan());
         ref byte dataRef = ref MemoryMarshal.GetReference(data.AsSpan());
         int prev = buckets[key];
-        int nodeLeft = 2 * (int)(cur & _windowMask);
+        int windowMask = _windowMask;
+        // The window mask bounds the distance as well as the slot: within one covered span every position has its
+        // own forest slot, so the tree cannot contain a foreign node and the inherited prefix holds.
+        long maxDistance = Math.Min(maxBackward, windowMask);
+        int nodeLeft = 2 * (int)(cur & windowMask);
         int nodeRight = nodeLeft + 1;
         int bestLenLeft = 0;
         int bestLenRight = 0;
         int added = 0;
+        int best = bestLen;
         if (shouldReroot) buckets[key] = (int)cur;
         for (int depth = MaxTreeSearchDepth; ; --depth)
         {
             long backward = prev == Invalid ? long.MaxValue : cur - prev;
-            // |_windowMask| bounds the distance as well as the slot: within one covered span every position
-            // has its own forest slot, so the tree cannot contain a foreign node and the inherited prefix holds.
-            if (backward <= 0 || backward > maxBackward || backward > _windowMask || depth == 0)
+            if (backward <= 0 || backward > maxDistance || depth == 0)
             {
                 if (shouldReroot)
                 {
@@ -156,12 +159,12 @@ internal sealed class BinaryTreeHasher
             }
             int prevIdx = (int)(prev - bufBase);
             int curLen = Math.Min(bestLenLeft, bestLenRight);
-            int len = curLen + MatchLength(data, curIdx + curLen, prevIdx + curLen, maxLength - curLen);
+            int len = curLen + MatchLength(ref dataRef, curIdx + curLen, prevIdx + curLen, maxLength - curLen);
             // A prefix-dictionary candidate (negative position) cannot be copied past the dictionary's end.
             int reportLen = prev < 0 ? Math.Min(len, -prev) : len;
-            if (matches != null && reportLen > bestLen)
+            if (matches != null && reportLen > best)
             {
-                bestLen = reportLen;
+                best = reportLen;
                 matches[matchPos + added] = new BackwardMatch { Distance = (int)backward, Length = reportLen };
                 added++;
             }
@@ -169,8 +172,8 @@ internal sealed class BinaryTreeHasher
             {
                 if (shouldReroot)
                 {
-                    Unsafe.Add(ref forest, (nuint)(uint)nodeLeft) = Unsafe.Add(ref forest, (nuint)(uint)(2 * (int)(prev & _windowMask)));
-                    Unsafe.Add(ref forest, (nuint)(uint)nodeRight) = Unsafe.Add(ref forest, (nuint)(uint)(2 * (int)(prev & _windowMask) + 1));
+                    Unsafe.Add(ref forest, (nuint)(uint)nodeLeft) = Unsafe.Add(ref forest, (nuint)(uint)(2 * (prev & windowMask)));
+                    Unsafe.Add(ref forest, (nuint)(uint)nodeRight) = Unsafe.Add(ref forest, (nuint)(uint)(2 * (prev & windowMask) + 1));
                 }
                 break;
             }
@@ -178,17 +181,18 @@ internal sealed class BinaryTreeHasher
             {
                 bestLenLeft = len;
                 if (shouldReroot) Unsafe.Add(ref forest, (nuint)(uint)nodeLeft) = prev;
-                nodeLeft = 2 * (int)(prev & _windowMask) + 1;
+                nodeLeft = 2 * (prev & windowMask) + 1;
                 prev = Unsafe.Add(ref forest, (nuint)(uint)nodeLeft);
             }
             else
             {
                 bestLenRight = len;
                 if (shouldReroot) Unsafe.Add(ref forest, (nuint)(uint)nodeRight) = prev;
-                nodeRight = 2 * (int)(prev & _windowMask);
+                nodeRight = 2 * (prev & windowMask);
                 prev = Unsafe.Add(ref forest, (nuint)(uint)nodeRight);
             }
         }
+        bestLen = best;
         return added;
     }
 
