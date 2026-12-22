@@ -335,6 +335,7 @@ internal sealed class DecoderCore
         _dictCopyRemaining = 0;
         _metaBlockRemainingLen = 0;
         _tailLength = 0;
+        _outputHint = 0;
     }
 
     public void Dispose()
