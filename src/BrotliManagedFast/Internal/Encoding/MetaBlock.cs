@@ -41,6 +41,11 @@ internal sealed class Histogram
     public int TotalCount;
     public double BitCost;
 
+    // From BitCost.Analyse, for histograms being clustered: the symbols that occur, and the sum of count * log2(count).
+    public ushort[] Used = Array.Empty<ushort>();
+    public int UsedCount;
+    public double LogSum;
+
     public Histogram(int size)
     {
         Data = new uint[size];
@@ -113,13 +118,15 @@ internal sealed class Histogram
 /// <summary>Entropy and Huffman-cost estimates (bit_cost.c).</summary>
 internal static class BitCost
 {
-    /// <summary>log2 of 0..255 (log2(0) taken as 0), the reference's kBrotliLog2Table.</summary>
+    private const int Log2TableSize = 4096;
+
+    /// <summary>log2 of small counts (log2(0) taken as 0), the reference's kBrotliLog2Table made longer.</summary>
     private static readonly double[] Log2Table = BuildLog2Table();
 
     private static double[] BuildLog2Table()
     {
-        var t = new double[256];
-        for (int i = 1; i < 256; i++) t[i] = Log2Slow(i);
+        var t = new double[Log2TableSize];
+        for (int i = 1; i < Log2TableSize; i++) t[i] = Log2Slow(i);
         return t;
     }
 
@@ -133,7 +140,7 @@ internal static class BitCost
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static double FastLog2(long v) => (ulong)v < 256 ? Log2Table[v] : Log2Slow(v);
+    public static double FastLog2(long v) => (ulong)v < Log2TableSize ? Log2Table[v] : Log2Slow(v);
 
     public static double BitsEntropy(ReadOnlySpan<uint> population)
     {
@@ -145,7 +152,7 @@ internal static class BitCost
             uint p = population[i];
             if (p == 0) continue;
             sum += p;
-            retval -= p * (p < 256 ? table[p] : Log2Slow(p));
+            retval -= p * (p < (uint)table.Length ? table[p] : Log2Slow(p));
         }
         if (sum != 0) retval += sum * FastLog2(sum);
         if (retval < sum) retval = sum;
@@ -241,6 +248,61 @@ internal static class BitCost
         }
         return bits;
     }
+
+    /// <summary>The cost of two histograms taken together, using <paramref name="sum"/> as scratch.</summary>
+    public static double PopulationCost(Histogram a, Histogram b, Histogram sum)
+    {
+        sum.CopyFrom(a);
+        sum.AddHistogram(b);
+        return PopulationCost(sum);
+    }
+
+    /// <summary>Fills in what <see cref="CombinedFloor"/> needs to know about a histogram.</summary>
+    public static void Analyse(Histogram h)
+    {
+        uint[] data = h.Data;
+        Span<ushort> used = stackalloc ushort[data.Length];
+        int n = HuffmanEncoder.CollectUsed(data, used);
+        if (h.Used.Length < n) h.Used = new ushort[n];
+        used.Slice(0, n).CopyTo(h.Used);
+        h.UsedCount = n;
+        double sum = 0;
+        for (int i = 0; i < n; i++)
+        {
+            uint c = data[used[i]];
+            sum += c * FastLog2(c);
+        }
+        h.LogSum = sum;
+    }
+
+    /// <summary>
+    /// A low estimate of the cost of two analysed histograms taken together, from the symbols of the smaller one alone:
+    /// the entropy of the sum, which changes only at those symbols, and most of what storing the larger one's code
+    /// takes. A sum has at least as many symbols to store as either part, and hardly ever a much cheaper code.
+    /// Negative infinity where the estimate is not worth making.
+    /// </summary>
+    public static double CombinedFloor(Histogram a, Histogram b)
+    {
+        const double CodeShare = 0.75;
+        const int MaxFloorSymbols = 128;
+        if (a.UsedCount > b.UsedCount) (a, b) = (b, a);
+        // Up to four symbols are costed by special cases; two dense histograms take nearly as long here as in full.
+        if (b.UsedCount <= 4 || a.UsedCount > MaxFloorSymbols) return double.NegativeInfinity;
+        double[] table = Log2Table;
+        uint[] small = a.Data, large = b.Data;
+        double gain = 0;
+        foreach (ushort symbol in a.Used.AsSpan(0, a.UsedCount))
+        {
+            uint before = large[symbol];
+            uint after = before + small[symbol];
+            gain += after < (uint)table.Length
+                ? after * table[after] - before * table[before]
+                : after * Log2Slow(after) - before * FastLog2(before);
+        }
+        double total = a.TotalCount + (double)b.TotalCount;
+        double code = b.BitCost - (b.TotalCount * FastLog2(b.TotalCount) - b.LogSum);
+        return total * FastLog2(a.TotalCount + (long)b.TotalCount) - b.LogSum - gain + CodeShare * code;
+    }
 }
 
 /// <summary>Greedy pairwise clustering of histograms (cluster.c).</summary>
@@ -289,10 +351,10 @@ internal static class HistogramCluster
         else
         {
             double threshold = numPairs == 0 ? 1e99 : Math.Max(0.0, pairs[0].CostDiff);
-            tmp.CopyFrom(output[idx1]);
-            tmp.AddHistogram(output[idx2]);
-            double costCombo = BitCost.PopulationCost(tmp);
-            if (costCombo < threshold - p.CostDiff)
+            double limit = threshold - p.CostDiff;
+            if (BitCost.CombinedFloor(output[idx1], output[idx2]) >= limit) return;
+            double costCombo = BitCost.PopulationCost(output[idx1], output[idx2], tmp);
+            if (costCombo < limit)
             {
                 p.CostCombo = costCombo;
                 isGoodPair = true;
@@ -325,6 +387,7 @@ internal static class HistogramCluster
         double costDiffThreshold = 0.0;
         int minClusterSize = 1;
         int numPairs = 0;
+        for (int i = 0; i < numClusters; ++i) BitCost.Analyse(output[clusters[clustersOffset + i]]);
         for (int idx1 = 0; idx1 < numClusters; ++idx1)
         {
             for (int idx2 = idx1 + 1; idx2 < numClusters; ++idx2)
@@ -344,6 +407,7 @@ internal static class HistogramCluster
             int bestIdx2 = pairs[0].Idx2;
             output[bestIdx1].AddHistogram(output[bestIdx2]);
             output[bestIdx1].BitCost = pairs[0].CostCombo;
+            BitCost.Analyse(output[bestIdx1]);
             clusterSize[bestIdx1] += clusterSize[bestIdx2];
             for (int i = 0; i < symbolsSize; ++i)
             {
@@ -386,31 +450,33 @@ internal static class HistogramCluster
         return numClusters;
     }
 
-    public static double BitCostDistance(Histogram histogram, Histogram candidate, Histogram tmp)
+    /// <summary>
+    /// The cluster that <paramref name="histogram"/> takes the fewest bits to add to, or <paramref name="bestOut"/> if
+    /// none is better. The clusters come from <see cref="Combine"/>, which has analysed them.
+    /// </summary>
+    public static uint Nearest(Histogram histogram, Histogram[] output, uint[] clusters, int numClusters, uint bestOut, Histogram tmp)
     {
-        if (histogram.TotalCount == 0) return 0.0;
-        tmp.CopyFrom(histogram);
-        tmp.AddHistogram(candidate);
-        return BitCost.PopulationCost(tmp) - candidate.BitCost;
+        if (histogram.TotalCount == 0) return bestOut;
+        BitCost.Analyse(histogram);
+        uint first = bestOut;
+        double bestBits = BitCost.PopulationCost(histogram, output[first], tmp) - output[first].BitCost;
+        for (int j = 0; j < numClusters; ++j)
+        {
+            Histogram candidate = output[clusters[j]];
+            if (clusters[j] == first || BitCost.CombinedFloor(histogram, candidate) - candidate.BitCost >= bestBits) continue;
+            double bits = BitCost.PopulationCost(histogram, candidate, tmp) - candidate.BitCost;
+            if (bits < bestBits)
+            {
+                bestBits = bits;
+                bestOut = clusters[j];
+            }
+        }
+        return bestOut;
     }
 
     private static void Remap(Histogram[] input, int inSize, uint[] clusters, int numClusters, Histogram[] output, Histogram tmp, uint[] symbols)
     {
-        for (int i = 0; i < inSize; ++i)
-        {
-            uint bestOut = i == 0 ? symbols[0] : symbols[i - 1];
-            double bestBits = BitCostDistance(input[i], output[bestOut], tmp);
-            for (int j = 0; j < numClusters; ++j)
-            {
-                double curBits = BitCostDistance(input[i], output[clusters[j]], tmp);
-                if (curBits < bestBits)
-                {
-                    bestBits = curBits;
-                    bestOut = clusters[j];
-                }
-            }
-            symbols[i] = bestOut;
-        }
+        for (int i = 0; i < inSize; ++i) symbols[i] = Nearest(input[i], output, clusters, numClusters, symbols[i == 0 ? 0 : i - 1], tmp);
         for (int i = 0; i < numClusters; ++i) output[clusters[i]].Clear();
         for (int i = 0; i < inSize; ++i) output[symbols[i]].AddHistogram(input[i]);
     }
@@ -468,15 +534,26 @@ internal static class HistogramCluster
         for (int i = 0; i < inSize; i += maxInputHistograms)
         {
             int numToCombine = Math.Min(inSize - i, maxInputHistograms);
-            for (int j = 0; j < numToCombine; ++j) clusters[numClusters + j] = (uint)(i + j);
-            int numNewClusters = Combine(output, tmp, clusterSize, histogramSymbols, i, clusters, numClusters, pairs, numToCombine, numToCombine, maxHistograms, pairsCapacity);
+            // Empty histograms stay out: Remap places them wherever their neighbour went, whatever is decided here, and
+            // on a small input most contexts are empty while the work grows with the square of the count.
+            int numUsed = 0;
+            for (int j = 0; j < numToCombine; ++j)
+            {
+                if (input[i + j].TotalCount != 0) clusters[numClusters + numUsed++] = (uint)(i + j);
+            }
+            if (numUsed == 0) continue;
+            // They still count as members, which is what makes merging the remaining clusters attractive.
+            clusterSize[clusters[numClusters]] += (uint)(numToCombine - numUsed);
+            int numNewClusters = Combine(output, tmp, clusterSize, histogramSymbols, i, clusters, numClusters, pairs, numUsed, numToCombine, maxHistograms, pairsCapacity);
             numClusters += numNewClusters;
         }
+        if (numClusters == 0) clusters[numClusters++] = 0;
         {
             int maxNumPairs = Math.Min(64 * numClusters, (numClusters / 2) * numClusters);
             if (pairs.Length < maxNumPairs + 1) pairs = new HistogramPair[maxNumPairs + 1];
             numClusters = Combine(output, tmp, clusterSize, histogramSymbols, 0, clusters, 0, pairs, numClusters, inSize, maxHistograms, maxNumPairs);
         }
+        if (input[0].TotalCount == 0) histogramSymbols[0] = clusters[0];
         Remap(input, inSize, clusters, numClusters, output, tmp, histogramSymbols);
         return Reindex(output, histogramSymbols, inSize);
     }
@@ -903,16 +980,7 @@ internal static class BlockSplitter
                 tmp.Clear();
                 for (uint j = 0; j < blockLengths[i]; ++j) tmp.Add(data[pos++]);
                 uint bestOut = i == 0 ? histogramSymbols[0] : histogramSymbols[i - 1];
-                double bestBits = HistogramCluster.BitCostDistance(tmp, all[bestOut], tmp2);
-                for (int j = 0; j < numFinalClusters; ++j)
-                {
-                    double curBits = HistogramCluster.BitCostDistance(tmp, all[clusters[j]], tmp2);
-                    if (curBits < bestBits)
-                    {
-                        bestBits = curBits;
-                        bestOut = clusters[j];
-                    }
-                }
+                bestOut = HistogramCluster.Nearest(tmp, all, clusters, numFinalClusters, bestOut, tmp2);
                 histogramSymbols[i] = bestOut;
                 if (newIndex[bestOut] == uint.MaxValue) newIndex[bestOut] = nextIndex++;
             }
