@@ -400,6 +400,8 @@ internal sealed class ZopfliParser
     private readonly uint[] _dictMatches = EmptyDictMatches();
     // Bytes before the stream that the decoder can address (prefix dictionary); static words lie beyond window + prefix.
     private int _prefixLength;
+    /// <summary>Stream bytes before position 0, for the distances of static-dictionary matches.</summary>
+    public long StreamOffset;
     private bool _useDictionary;
 
     public ZopfliParser(int treeBits, int distanceAlphabetLimit, long maxDistanceLimit, int maxZopfliLen, int maxCandidates, int passes, int lastPassCandidates,
@@ -895,7 +897,7 @@ internal sealed class ZopfliParser
         long curPos = blockStart + pos;
         int curIdx = (int)(curPos - bufBase);
         long maxDistance = Math.Min(curPos - historyStart, maxBackwardLimit);
-        long dictionaryStart = Math.Min(curPos, maxBackwardLimit) + _prefixLength;
+        long dictionaryStart = Math.Min(curPos + StreamOffset, maxBackwardLimit) + _prefixLength;
         int maxLen = numBytes - pos;
         int result = 0;
         ref byte bufRef = ref MemoryMarshal.GetReference(buf.AsSpan());
@@ -1145,7 +1147,7 @@ internal sealed class ZopfliParser
             int distance = (int)next.Distance;
             int distCode = (int)next.DistanceCode;
             int lenCode = (int)next.LengthCode;
-            long dictionaryStart = Math.Min(blockStart + pos, maxBackwardLimit) + _prefixLength;
+            long dictionaryStart = Math.Min(blockStart + pos + StreamOffset, maxBackwardLimit) + _prefixLength;
             bool isDictionary = distance > dictionaryStart;
             if (_numCmds == _cmds.Length) Array.Resize(ref _cmds, _cmds.Length * 2);
             int distSymbol = DistanceSymbol(distCode);
@@ -1194,7 +1196,7 @@ internal sealed class ZopfliParser
             if (_useDictionary)
             {
                 int bestLen = found > 0 ? _matches[curMatchPos + found - 1].Length : 1;
-                found += FindDictionaryMatches(buf, (int)(pos - bufBase), Math.Max(4, bestLen + 1), maxLength, Math.Min(pos, maxBackwardLimit) + _prefixLength, curMatchPos + found);
+                found += FindDictionaryMatches(buf, (int)(pos - bufBase), Math.Max(4, bestLen + 1), maxLength, Math.Min(pos + StreamOffset, maxBackwardLimit) + _prefixLength, curMatchPos + found);
             }
             int curMatchEnd = curMatchPos + found;
             _numMatches[i] = found;

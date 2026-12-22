@@ -92,7 +92,7 @@ byte[] compressed = BrotliEncoder.Compress(hugeInput, options);
 byte[] back = BrotliDecoder.Decompress(compressed, new BrotliDecompressionOptions { MaxWindowLog = 30 });
 ```
 
-Concatenation and multi-threaded compression. Fragments written with `Concatenable` and the same window settings join in any order into one valid stream; `BrotliParallel` compresses chunks on several threads this way:
+Concatenation and multi-threaded compression. Fragments written with `Concatenable` and the same window settings join in any order into one valid stream; `BrotliParallel` compresses one input on several threads:
 
 ```csharp
 var options = new BrotliCompressionOptions { Quality = 6, WindowLog = 22, Concatenable = true };
@@ -122,7 +122,7 @@ brotli-managed -d file.tar.br
 | `BrotliDecoderError` | Why the last result was `InvalidData`. |
 | `BrotliDictionary` | Prepared prefix dictionary, immutable and shareable. |
 | `BrotliStream` | `Stream` over the codec, sync and async; throws `InvalidDataException` on corrupt input. |
-| `BrotliConcat`, `BrotliParallel` | Join concatenable fragments; compress chunks on several threads. |
+| `BrotliConcat`, `BrotliParallel` | Join concatenable fragments; compress one input on several threads. |
 
 ## Building
 

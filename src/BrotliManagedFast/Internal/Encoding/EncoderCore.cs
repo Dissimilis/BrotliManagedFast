@@ -225,6 +225,10 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     private readonly int _blockSize;
     private int _maxBackward;
     private readonly bool _concatenable;
+    /// <summary>What precedes this encoder's output has distances in the decoder's cache that are not known here.</summary>
+    private readonly bool _coldDistances;
+    /// <summary>Stream bytes before virtual position 0: static-dictionary distances depend on the position in the stream.</summary>
+    private readonly long _streamOffset;
     private readonly ArrayPool<byte> _pool;
 
     // Sliding input buffer: bytes [_dictLength .. ) are stream data; a prefix dictionary occupies [0, _dictLength).
@@ -361,7 +365,10 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
 
     /// <param name="options">Read here only; later changes to it have no effect.</param>
     /// <param name="inputSize">The size of the input when the caller has all of it; the options' own hint wins.</param>
-    public EncoderCore(BrotliCompressionOptions options, long inputSize = 0)
+    /// <param name="streamOffset">For one part of a stream whose parts are compressed separately, the bytes before it;
+    /// -1 for a whole stream. A part keeps the options' window, and only the first writes the header.</param>
+    /// <param name="history">The end of those bytes, which the part may refer to.</param>
+    public EncoderCore(BrotliCompressionOptions options, long inputSize = 0, long streamOffset = -1, ReadOnlySpan<byte> history = default)
     {
         // Several pooled buffers are acquired below. If any acquisition fails, hand back the ones
         // already taken: the caller never receives the instance, so nothing else can dispose it.
@@ -381,10 +388,10 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             // so the extra instruction is a small loss there.
             _prefetchBuckets = _q.UseBuckets && options.Quality >= 5;
             PrepareDistanceCandidates();
-            _sizeHint = options.SizeHint > 0 ? options.SizeHint : inputSize;
+            _sizeHint = options.SizeHint > 0 ? options.SizeHint : inputSize + history.Length;
             _largeWindow = options.LargeWindow && options.WindowLog > Constants.MaxWindowBits;
             int wbits = options.WindowLog;
-            if (_sizeHint > 0 && !_largeWindow && !options.Concatenable)
+            if (_sizeHint > 0 && !_largeWindow && !options.Concatenable && streamOffset < 0)
             {
                 wbits = WindowBitsFor(_sizeHint, wbits);
             }
@@ -404,6 +411,9 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             _concatenable = options.Concatenable;
             _pool = options.Pool ?? ArrayPool<byte>.Shared;
             // A concatenable fragment cannot know its position in the joined stream, which dictionary distances depend on.
+            _coldDistances = _concatenable || streamOffset > 0;
+            _streamOffset = Math.Max(0, streamOffset - history.Length);
+            _headerWritten = streamOffset > 0;
             _staticDictionary = _q.UseBuckets && !_concatenable;
             if (_staticDictionary)
             {
@@ -419,10 +429,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             {
                 options.Dictionary!.Span.CopyTo(_buf);
             }
-            _bufLen = _dictLength;
+            history.CopyTo(_buf.AsSpan(_dictLength));
+            _bufLen = _dictLength + history.Length;
             _bufBase = -_dictLength;
-            _streamPos = 0;
-            _inputEnd = 0;
+            _streamPos = history.Length;
+            _inputEnd = history.Length;
             _matchStart = -_dictLength;
 
             _head = Array.Empty<int>();
@@ -567,6 +578,43 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                     ulong w = WordAt(ref dictRef, Index(p), _dictLength);
                     _dictHead[_q.Quick ? HashQuick(w, shift64) : HashGreedy(w, shift64)] = (int)p;
                 }
+            }
+        }
+    }
+
+    private bool _historyIndexed;
+
+    /// <summary>Makes the bytes before the first block findable, for a part of a stream that starts with some.</summary>
+    private void IndexHistory()
+    {
+        _historyIndexed = true;
+        long end = _streamPos;
+        // Only positions whose whole key is there, which matters when a tiny last block follows.
+        end = Math.Min(end, _inputEnd - 7);
+        if (_q.Zopfli)
+        {
+            // The last 127 positions belong to StitchHasher.
+            BinaryTreeHasher hasher = _zopfli!.Hasher;
+            for (long p = 0; p <= _streamPos - BinaryTreeHasher.MaxTreeCompLength; p++) hasher.Store(_buf, _bufBase, p, Math.Min(_maxBackward, p));
+        }
+        else if (_q.UseBuckets)
+        {
+            if (_bucketHashFive) InsertRange<BucketHash5>(0, end);
+            else if (_tags.Length == 0) InsertRange<BucketHash4>(0, end);
+            else InsertRange<BucketHash4Tag16>(0, end);   // the same whatever the slot count
+        }
+        else
+        {
+            ref byte buf = ref MemoryMarshal.GetReference(_buf.AsSpan());
+            ref int head = ref MemoryMarshal.GetReference(_head.AsSpan());
+            int shift64 = 64 - _hashBits;
+            int mask = (1 << _hashBits) - 1;
+            int wiggle = _q.Quick ? (_q.Sweep - 1) << 3 : 0;
+            for (int i = 0; i < (int)end; i++)
+            {
+                ulong w = Read64(ref buf, i);
+                int key = _q.Quick ? (HashQuick(w, shift64) + (i & wiggle)) & mask : HashGreedy(w, shift64);
+                Unsafe.Add(ref head, (nuint)(uint)key) = i;
             }
         }
     }
@@ -1394,7 +1442,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         if (_dictNumMatches < (_dictNumLookups >> 7)) return;
         int key = StaticDictionaryHash.Hash14(cur) << 1;
         // Dictionary words sit beyond the window and the prefix dictionary.
-        long dictionaryDistance = Math.Min(vpos, _maxBackward) + _dictLength;
+        long dictionaryDistance = Math.Min(vpos + _streamOffset, _maxBackward) + _dictLength;
         ReadOnlySpan<byte> dict = StaticDictionary.Data;
         ReadOnlySpan<byte> sizeBits = StaticDictionary.SizeBitsByLength;
         ReadOnlySpan<int> offsets = StaticDictionary.OffsetsByLength;
@@ -1566,7 +1614,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int ShortCode(int distance)
     {
-        if (_concatenable) return ShortCodeConcatenable(distance);
+        if (_coldDistances) return ShortCodeColdCache(distance);
         // The reference's ComputeDistanceCode: the last two distances exactly, then within three of either, then
         // the older two. Two range tests replace twelve comparisons.
         ref int c = ref MemoryMarshal.GetReference(_distCache.AsSpan());
@@ -1583,8 +1631,8 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         return -1;
     }
 
-    /// <summary>A concatenable fragment may use only the cache entries it pushed itself.</summary>
-    private int ShortCodeConcatenable(int distance)
+    /// <summary>With an unknown cache before it, an encoder may use only the entries it pushed itself.</summary>
+    private int ShortCodeColdCache(int distance)
     {
         int usable = Math.Min(_distPushed, 4);
         int[] c = _distCache;
@@ -2179,6 +2227,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         if (_q.UseBuckets)
         {
             if (!_bucketHashChosen) ChooseBucketHash(start, length);
+            if (!_historyIndexed) IndexHistory();
             if (Prefetch.IsSve)
             {
                 if (_bucketHashFive) FindCommands<SvePrefetching<BucketHash5>>(end);
@@ -2196,12 +2245,14 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         else if (_q.Quick)
         {
             if (!_tableWidthChosen) ChooseTableWidth(start, length);
+            if (!_historyIndexed) IndexHistory();
             if (_q.Sweep == 2) FindCommandsQuick<Sweep2>(end);
             else FindCommandsQuick<Sweep4>(end);
         }
         else
         {
             if (!_tableWidthChosen && _quality != 2) ChooseTableWidth(start, length);
+            if (!_historyIndexed) IndexHistory();
             if (_quality == 2) FindCommandsGreedy<GreedyProbeLast>(end);
             else FindCommandsGreedy<GreedyPlain>(end);
         }
@@ -2468,10 +2519,12 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         ZopfliParser z = _zopfli!;
         _numCommands = 0;
 
-        // Concatenable fragments: cache entries this encoder did not push are unknown and must never be referenced.
-        int usable = _concatenable ? Math.Min(_distPushed, 4) : 4;
+        // Cache entries this encoder did not push may be unknown and must then never be referenced.
+        int usable = _coldDistances ? Math.Min(_distPushed, 4) : 4;
         for (int k = usable; k < 4; k++) _distCache[k] = int.MaxValue / 2;
         PrepareDistanceCandidates();
+        z.StreamOffset = _streamOffset;
+        if (!_historyIndexed) IndexHistory();
         if (start == 0 && _dictLength > 0)
         {
             // Make the prefix dictionary findable (its last 127 positions are stored by the stitch below).
@@ -2486,7 +2539,6 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         {
             int n = (int)Math.Min(chunk, end - p);
             StitchHasher(p, end);
-            // A concatenable fragment cannot know its position in the final stream, which static-dictionary distances depend on.
             lastInsertLen = z.Parse(_buf, _bufBase, p, n, _maxBackward, _matchStart, _concatenable ? 0 : _dictLength, !_concatenable, _distCache, lastInsertLen, this);
         }
         if (lastInsertLen > 0) AddZopfliCommand(Index(end - lastInsertLen), lastInsertLen, 0, 0, 0, 0, false);

@@ -4,7 +4,10 @@ using SysBrotli = System.IO.Compression;
 
 namespace BrotliManagedFast.Tests;
 
-/// <summary>State kept between calls: idle decoder and encoder tables, and buffers that grow with the input.</summary>
+/// <summary>
+/// State kept between calls (idle decoder and encoder tables), buffers that grow with the input, and streams whose
+/// parts are compressed on separate threads with the input before them as history.
+/// </summary>
 public class ReuseAndPartsTests
 {
     private static byte[] Native(byte[] compressed, int length)
@@ -277,5 +280,74 @@ public class ReuseAndPartsTests
             Assert.False(BrotliEncoder.TryCompress(data, new byte[50], out _, options));
             Assert.Equal(expected, BrotliEncoder.Compress(data, options));
         }
+    }
+
+    // ------------------------------------------------------------------ parts of one stream
+
+    [Theory]
+    [MemberData(nameof(AllQualities))]
+    public void PartsWithHistoryMakeOneStream(int quality)
+    {
+        byte[] data = Mixed(quality >= 10 ? 300_000 : 1_000_003);
+        foreach (int windowLog in new[] { 10, 16, 22 })
+        {
+            foreach (int chunk in new[] { 65_536, 131_071, 262_144 })
+            {
+                var options = new BrotliCompressionOptions { Quality = quality, WindowLog = windowLog };
+                byte[] compressed = BrotliParallel.Compress(data, options, chunk, 4);
+                Assert.True(data.AsSpan().SequenceEqual(Native(compressed, data.Length)), $"window {windowLog}, chunks of {chunk}: native");
+                Assert.True(data.AsSpan().SequenceEqual(BrotliDecoder.Decompress(compressed)), $"window {windowLog}, chunks of {chunk}");
+                Assert.Equal(compressed, BrotliParallel.Compress(data, options, chunk, 2));
+                Assert.Equal(quality, options.Quality);
+                Assert.Equal(windowLog, options.WindowLog);
+            }
+        }
+    }
+
+    public static IEnumerable<object[]> AllQualities() => Enumerable.Range(0, 12).Select(q => new object[] { q });
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(9)]
+    [InlineData(11)]
+    public void ATinyLastPartRoundtrips(int quality)
+    {
+        byte[] data = Mixed(65_536 * 2 + 10);
+        for (int tail = 1; tail <= 10; tail++)
+        {
+            byte[] input = data.AsSpan(0, 65_536 * 2 + tail).ToArray();
+            byte[] compressed = BrotliParallel.Compress(input, new BrotliCompressionOptions { Quality = quality }, 65_536, 3);
+            Assert.True(input.AsSpan().SequenceEqual(Native(compressed, input.Length)), $"{tail} bytes");
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(9)]
+    [InlineData(10)]
+    public void PartsReferToTheInputBeforeThem(int quality)
+    {
+        // Every chunk repeats the same incompressible bytes, so only the first has to carry them.
+        byte[] unique = Corpus.Random(65_536, 77);
+        byte[] data = Enumerable.Repeat(unique, 6).SelectMany(x => x).ToArray();
+        byte[] compressed = BrotliParallel.Compress(data, new BrotliCompressionOptions { Quality = quality }, 65_536, 4);
+        Assert.True(data.AsSpan().SequenceEqual(Native(compressed, data.Length)));
+        Assert.InRange(compressed.Length, 1, unique.Length + 2_000);
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(9)]
+    [InlineData(11)]
+    public void PartsWithALargeWindowRoundtrip(int quality)
+    {
+        byte[] data = Mixed(400_000);
+        byte[] compressed = BrotliParallel.Compress(data, new BrotliCompressionOptions { Quality = quality, LargeWindow = true, WindowLog = 26 }, 65_536, 4);
+        Assert.True(data.AsSpan().SequenceEqual(BrotliDecoder.Decompress(compressed, new BrotliDecompressionOptions { MaxWindowLog = 26 })));
     }
 }
