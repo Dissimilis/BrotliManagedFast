@@ -1335,36 +1335,44 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             }
         }
         int n = keyed ? _bucketNum[h] : 0;
-        int slots = Math.Min(n, 1 << _slotBits);
         ref int bucket = ref Unsafe.Add(ref MemoryMarshal.GetReference(_buckets.AsSpan()), h << _slotBits);
         ref byte bufRef = ref bufRef0;
         if (default(THash).TagSlots != 0)
         {
             // An empty bucket has nothing but what the pooled tables held before.
             if (n != 0) TaggedSearch<THash>(ref bucket, h, (byte)(key >> (_hashShift - 8)), n, vpos, idx, cur, maxLen, minCand, ref bestLen, ref bestDist, ref bestScore);
-            slots = 0;
         }
-        // Newest-first: the byte-at-bestLen filter below relies on the nearest equal-length candidate coming first.
-        for (int k = 1; k <= slots; k++)
+        else if (n != 0 && bestLen < maxLen)
         {
-            long c = Unsafe.Add(ref bucket, (nuint)(uint)((n - k) & _slotMask));
-            if (c >= vpos) continue;
-            if (c < minCand && c >= 0) break;          // entries only get older from here
-            int ci = Index(c);
-            if (ci < 0) break;
-            if (bestLen >= maxLen) break;
-            if (Unsafe.Add(ref bufRef, (nuint)(uint)(ci + bestLen)) != Unsafe.Add(ref bufRef, (nuint)(uint)(idx + bestLen))) continue;
-            if (Read32(buf, ci) != cur) continue;
-            int len = MinMatch + CommonLength(ci + MinMatch, idx + MinMatch, maxLen - MinMatch);
-            int distance = DistanceFor(vpos, c);
-            if (distance <= 0 || distance > Constants.MaxAllowedDistance) continue;
-            int score = Score(len, distance);
-            if (score > bestScore)
+            int slots = Math.Min(n, 1 << _slotBits);
+            // Stream positions fit an int here, and one below the window or the buffer ends the walk.
+            int position = (int)vpos;
+            int oldest = (int)Math.Max(minCand, _bufBase);
+            if (oldest < 0) oldest = 0;   // the prefix dictionary has tables of its own
+            int toIndex = idx - position;
+            // A better match agrees in the four bytes up to the one after the best length, which few others do. Newest
+            // first: this filter relies on the nearest equal-length candidate coming first.
+            int tail = Math.Max(bestLen, 3) - 3;
+            uint tailBytes = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, (nuint)(uint)(idx + tail)));
+            for (int k = 1; k <= slots; k++)
             {
-                bestScore = score;
-                bestLen = len;
-                bestDist = distance;
-                if (len >= _q.NiceLength) break;
+                int c = Unsafe.Add(ref bucket, (nuint)(uint)((n - k) & _slotMask));
+                if (c >= position) continue;
+                if (c < oldest) break;          // entries only get older from here
+                int ci = c + toIndex;
+                if (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, (nuint)(uint)(ci + tail))) != tailBytes || Read32(buf, ci) != cur) continue;
+                int len = MinMatch + CommonLength(ci + MinMatch, idx + MinMatch, maxLen - MinMatch);
+                int distance = position - c;
+                int score = Score(len, distance);
+                if (score > bestScore)
+                {
+                    bestScore = score;
+                    bestLen = len;
+                    bestDist = distance;
+                    if (len >= _q.NiceLength || len >= maxLen) break;
+                    tail = len - 3;
+                    tailBytes = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, (nuint)(uint)(idx + tail)));
+                }
             }
         }
         if (_dictBuckets.Length != 0 && keyed) ProbeDictionary(h, idx, cur, maxLen, vpos, ref bestLen, ref bestDist, ref bestScore);
@@ -1890,14 +1898,17 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 }
             }
         }
-        // 2. The neighbouring keys (four at quality 4, two at quality 3).
+        // 2. The neighbouring keys (four at quality 4, two at quality 3). A better match agrees in the four bytes up
+        //    to the one after the best length, which few others do.
+        int tail = Math.Max(bestLen, 3) - 3;
+        uint tailBytes = bestLen < maxLen ? Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, (nuint)(uint)(idx + tail))) : 0;
         for (int i = 0; i < default(TSweep).Count; i++)
         {
             int cand = Unsafe.Add(ref head, (nuint)(uint)((key + (i << 3)) & mask));
             if (cand == int.MinValue) continue;
             int ci = (int)(cand - bufBase);   // live entries are readable (Slide clears the rest)
             if (bestLen >= maxLen) break;
-            if (Unsafe.Add(ref bufRef, (nuint)(uint)(ci + bestLen)) != cmp) continue;
+            if (Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, (nuint)(uint)(ci + tail))) != tailBytes) continue;
             int len = CommonLength(ci, idx, maxLen);
             if (len < MinMatch) continue;
             c = cand;
@@ -1911,7 +1922,12 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 outDist = distance;
                 outScore = score;
                 bestLen = len;
-                if (len < maxLen) cmp = Unsafe.Add(ref bufRef, (nuint)(uint)(idx + len));
+                if (len < maxLen)
+                {
+                    cmp = Unsafe.Add(ref bufRef, (nuint)(uint)(idx + len));
+                    tail = len - 3;
+                    tailBytes = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref bufRef, (nuint)(uint)(idx + tail)));
+                }
             }
         }
         // 3. The prefix dictionary, when nothing was found (cold). The match comes back packed: out arguments to a
