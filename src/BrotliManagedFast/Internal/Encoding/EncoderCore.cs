@@ -62,11 +62,14 @@ internal readonly struct QualityParams
         4 => new QualityParams(18, 16, true, 64, 16, 1, sweep: 4),
         5 => new QualityParams(17, 32, true, 96, 16, 1, 16, 4),
         6 => new QualityParams(18, 48, true, 128, 16, 1, 15, 5),
-        7 => new QualityParams(18, 64, true, 192, 18, 1, 15, 6),
+        // From 7 the metablocks are split into blocks of their own statistics, up to 13 literal codes each, and a long
+        // metablock shares those codes between more data: 2 MB ones were 0.1 to 1.5 percent smaller than 256 KB on
+        // inputs over 1 MB and up to a quarter faster. The reference goes to 8 MB; 4 MB gained another 0.2 percent.
+        7 => new QualityParams(18, 64, true, 192, 21, 1, 15, 6),
         // Binary data at 8 walks 64 slots, not 128: they bought a DLL 0.16 percent and a map tile nothing, for 1.7
         // times the encode time. Text keeps the depth, which is where its ratio comes from.
-        8 => new QualityParams(18, 128, true, 256, 17, 1, 15, 7, binarySlotBits: 6),
-        9 => new QualityParams(18, 256, true, 512, 18, 1, 15, 8),
+        8 => new QualityParams(18, 128, true, 256, 21, 1, 15, 7, binarySlotBits: 6),
+        9 => new QualityParams(18, 256, true, 512, 21, 1, 15, 8),
         // Qualities 10 and 11 run the shortest-path parser over a binary-tree hasher and split the metablock
         // into blocks with per-context histograms; 10 expands one command start per position and takes the
         // longest match above 150 bytes, 11 expands five and runs two more passes over the previous pass's statistics.
