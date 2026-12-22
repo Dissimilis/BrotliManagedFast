@@ -14,6 +14,150 @@ public class ReuseAndPartsTests
         return output.AsSpan(0, written).ToArray();
     }
 
+    private static byte[] NativeCompress(byte[] data, int quality)
+    {
+        var output = new byte[data.Length + 1024];
+        Assert.True(SysBrotli.BrotliEncoder.TryCompress(data, output, out int written, quality, 22));
+        return output.AsSpan(0, written).ToArray();
+    }
+
+    /// <summary>Text, integers and incompressible bytes in turn, repeating from half way.</summary>
+    private static byte[] Mixed(int length)
+    {
+        var data = new byte[length];
+        int half = length / 2;
+        for (int at = 0, k = 0; at < half; k++)
+        {
+            byte[] piece = (k % 3) switch { 0 => Corpus.Text(60_000, k), 1 => Corpus.Ints(45_000, k), _ => Corpus.Random(20_000, k) };
+            int n = Math.Min(piece.Length, half - at);
+            piece.AsSpan(0, n).CopyTo(data.AsSpan(at));
+            at += n;
+        }
+        data.AsSpan(0, length - half).CopyTo(data.AsSpan(half));
+        return data;
+    }
+
+    // ------------------------------------------------------------------ decoder
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(5)]
+    [InlineData(9)]
+    [InlineData(11)]
+    public void EveryTruncationOfASmallStreamIsRejected(int quality)
+    {
+        foreach (byte[] data in new[] { Corpus.Text(700, 5), Corpus.Ints(400, 6), Corpus.Random(90, 7) })
+        {
+            byte[] compressed = NativeCompress(data, quality);
+            var output = new byte[data.Length + 32];
+            for (int n = 0; n < compressed.Length; n++)
+            {
+                // The bytes after the cut are there in memory: the decoder must not have looked at them.
+                Assert.False(BrotliDecoder.TryDecompress(compressed.AsSpan(0, n), output, out _), $"quality {quality}, {n} of {compressed.Length} bytes");
+                Assert.True(BrotliDecoder.TryDecompress(compressed, output, out int written));
+                Assert.True(data.AsSpan().SequenceEqual(output.AsSpan(0, written)));
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(7)]
+    [InlineData(30)]
+    [InlineData(63)]
+    [InlineData(1000)]
+    public void InputInPiecesDecodesTheSame(int piece)
+    {
+        byte[] data = Mixed(90_000);
+        foreach (int quality in new[] { 1, 5, 11 })
+        {
+            byte[] compressed = NativeCompress(data, quality);
+            var output = new byte[data.Length];
+            using var decoder = new BrotliDecoder(null);
+            int written = 0;
+            int consumed = 0;
+            OperationStatus status = OperationStatus.NeedMoreData;
+            while (status == OperationStatus.NeedMoreData)
+            {
+                int n = Math.Min(piece, compressed.Length - consumed);
+                status = decoder.Decompress(compressed.AsSpan(consumed, n), output.AsSpan(written), out int c, out int w);
+                consumed += c;
+                written += w;
+                Assert.True(c + w > 0 || status == OperationStatus.Done);
+            }
+            Assert.Equal(OperationStatus.Done, status);
+            Assert.Equal(data.Length, written);
+            Assert.True(data.AsSpan().SequenceEqual(output));
+        }
+    }
+
+    [Fact]
+    public void ADecoderKeptAfterAFailureOrOtherOptionsStartsClean()
+    {
+        byte[] text = Corpus.Text(20_000, 31);
+        byte[] dictionaryBytes = Corpus.Text(4_000, 32);
+        byte[] plain = NativeCompress(text, 9);
+        byte[] quoting = dictionaryBytes.AsSpan(500, 3000).ToArray();
+        BrotliDictionary dictionary = BrotliDictionary.Create(dictionaryBytes);
+        byte[] withDictionary = BrotliEncoder.Compress(quoting, new BrotliCompressionOptions { Quality = 5, Dictionary = dictionary });
+        byte[] corrupt = plain.ToArray();
+        for (int i = 40; i < 80; i++) corrupt[i] ^= 0x5A;
+        var small = new byte[100];
+        for (int round = 0; round < 3; round++)
+        {
+            Assert.True(text.AsSpan().SequenceEqual(BrotliDecoder.Decompress(plain)));
+            Assert.False(BrotliDecoder.TryDecompress(plain, small, out _));
+            Assert.True(quoting.AsSpan().SequenceEqual(BrotliDecoder.Decompress(withDictionary, new BrotliDecompressionOptions { Dictionary = dictionary })));
+            // Without the dictionary the same stream must not find the one used just before.
+            var output = new byte[quoting.Length];
+            bool decoded = BrotliDecoder.TryDecompress(withDictionary, output, out int written);
+            Assert.False(decoded && quoting.AsSpan().SequenceEqual(output.AsSpan(0, written)));
+            Assert.ThrowsAny<Exception>(() => BrotliDecoder.Decompress(plain, new BrotliDecompressionOptions { MaxOutputLength = 1000 }));
+            Assert.ThrowsAny<Exception>(() => BrotliDecoder.Decompress(plain.AsSpan(0, plain.Length / 2)));
+            if (BrotliDecoder.TryDecompress(corrupt, new byte[text.Length], out _)) Assert.Fail("The corrupt stream decoded.");
+            Assert.True(text.AsSpan().SequenceEqual(BrotliDecoder.Decompress(plain)));
+        }
+    }
+
+    /// <summary>Decompresses something else whenever it is asked for memory, as a writer over another codec might.</summary>
+    private sealed class NestingWriter(byte[] otherCompressed, byte[] other) : IBufferWriter<byte>
+    {
+        private readonly ArrayBufferWriter<byte> _inner = new();
+
+        public ReadOnlySpan<byte> Written => _inner.WrittenSpan;
+
+        public void Advance(int count) => _inner.Advance(count);
+
+        public Memory<byte> GetMemory(int sizeHint = 0) => _inner.GetMemory(sizeHint);
+
+        public Span<byte> GetSpan(int sizeHint = 0)
+        {
+            Assert.True(other.AsSpan().SequenceEqual(BrotliDecoder.Decompress(otherCompressed)));
+            Assert.True(other.AsSpan().SequenceEqual(BrotliDecoder.Decompress(BrotliEncoder.Compress(other, new BrotliCompressionOptions { Quality = 1 }))));
+            return _inner.GetSpan(sizeHint);
+        }
+    }
+
+    [Fact]
+    public void CallsInsideAnotherCallDoNotShareItsState()
+    {
+        byte[] data = Mixed(300_000);
+        byte[] other = Corpus.Text(5_000, 41);
+        byte[] otherCompressed = NativeCompress(other, 5);
+
+        var decoded = new NestingWriter(otherCompressed, other);
+        BrotliDecoder.Decompress(NativeCompress(data, 5), decoded);
+        Assert.True(data.AsSpan().SequenceEqual(decoded.Written));
+
+        foreach (int quality in new[] { 0, 1, 4, 5, 9 })
+        {
+            var encoded = new NestingWriter(otherCompressed, other);
+            BrotliEncoder.Compress(data, encoded, new BrotliCompressionOptions { Quality = quality });
+            Assert.True(data.AsSpan().SequenceEqual(Native(encoded.Written.ToArray(), data.Length)));
+        }
+    }
+
     // ------------------------------------------------------------------ encoder
 
     [Theory]

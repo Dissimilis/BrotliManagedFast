@@ -1,5 +1,12 @@
 using System;
-using BrotliManagedFast.Internal;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+#if NET7_0_OR_GREATER
+using System.Runtime.Intrinsics;
+#endif
+#if !NETSTANDARD2_0
+using System.Numerics;
+#endif
 
 namespace BrotliManagedFast.Internal;
 
@@ -51,10 +58,6 @@ internal static class HuffmanTable
     };
 
     private const int ReverseBitsLowest = 1 << 7;
-    private const int ReverseBits16Lowest = 1 << 15;
-
-    /// <summary>Bit reversal of a 16-bit key (root tables wider than 8 bits need keys up to 15 bits).</summary>
-    private static int Reverse16(int key) => (ReverseBits8[key & 0xFF] << 8) | ReverseBits8[key >> 8];
 
     public static uint Make(int bits, int value) => ((uint)bits << 16) | (uint)value;
 
@@ -65,19 +68,6 @@ internal static class HuffmanTable
             end -= step;
             table[start + end] = code;
         } while (end > 0);
-    }
-
-    private static int NextTableBitSize(ReadOnlySpan<int> count, int len, int rootBits)
-    {
-        int left = 1 << (len - rootBits);
-        while (len < Constants.HuffmanMaxCodeLength)
-        {
-            left -= count[len];
-            if (left <= 0) break;
-            ++len;
-            left <<= 1;
-        }
-        return len - rootBits;
     }
 
     /// <summary>
@@ -132,75 +122,113 @@ internal static class HuffmanTable
     }
 
     /// <summary>
-    /// Builds a two-level table from <paramref name="symbolsByLength"/> (symbols sorted by code length, then by
-    /// symbol value, only non-zero lengths) and <paramref name="count"/> (histogram of lengths 1..15;
-    /// entries for lengths &gt; root bits are consumed/modified). Returns the total table size used.
+    /// Copies the first <paramref name="n"/> entries of a table over the next n, which fills a table one bit wider.
     /// </summary>
-    public static int BuildTable(Span<uint> rootTable, int rootBits, ReadOnlySpan<ushort> symbolsByLength, Span<int> count)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Double(ref uint table, int n)
     {
-        int maxLength = Constants.HuffmanMaxCodeLength;
-        while (maxLength > 0 && count[maxLength] == 0) maxLength--;
-
-        int tableOffset = 0;
-        int tableBits = rootBits;
-        int tableSize = 1 << tableBits;
-        int totalSize = tableSize;
-
-        if (tableBits > maxLength)
+#if NET7_0_OR_GREATER
+        if (n >= 8)
         {
-            tableBits = maxLength;
-            tableSize = 1 << tableBits;
-        }
-        int key = 0;
-        int keyStep = ReverseBits16Lowest;
-        int bits = 1;
-        int step = 2;
-        int symIdx = 0;
-        do
-        {
-            for (int bitsCount = count[bits]; bitsCount != 0; --bitsCount)
+            ref uint dst = ref Unsafe.Add(ref table, (nuint)(uint)n);
+            for (int i = 0; i < n; i += 8)
             {
-                uint code = Make(bits, symbolsByLength[symIdx++]);
-                Replicate(rootTable, tableOffset + Reverse16(key), step, tableSize, code);
-                key += keyStep;
+                Unsafe.As<uint, Vector256<uint>>(ref Unsafe.Add(ref dst, (nuint)(uint)i)) = Unsafe.As<uint, Vector256<uint>>(ref Unsafe.Add(ref table, (nuint)(uint)i));
             }
-            step <<= 1;
-            keyStep >>= 1;
-        } while (++bits <= tableBits);
-
-        while (totalSize != tableSize)
-        {
-            rootTable.Slice(0, tableSize).CopyTo(rootTable.Slice(tableSize));
-            tableSize <<= 1;
+            return;
         }
+#endif
+        for (int i = 0; i < n; i++) Unsafe.Add(ref table, n + i) = Unsafe.Add(ref table, i);
+    }
 
-        keyStep = ReverseBits16Lowest >> (rootBits - 1);
-        int subKey = ReverseBits16Lowest << 1;
-        int subKeyStep = ReverseBits16Lowest;
-        step = 2;
-        for (int len = rootBits + 1; len <= maxLength; ++len)
+    /// <summary>The bit-reversed code after <paramref name="code"/>, which must not be all ones below <paramref name="end"/>, a power of two.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int NextCode(int code, int end)
+    {
+        int bit = 1 << BitOperations.Log2((uint)(code ^ (end - 1)));
+        return (code & (bit - 1)) | bit;
+    }
+
+    /// <summary>
+    /// Builds a two-level table from <paramref name="symbolsByLength"/> (symbols sorted by code length, then by
+    /// symbol value, only non-zero lengths) and <paramref name="count"/> (histogram of lengths 1..15). The code must
+    /// be complete, which the reader has checked: its lengths use up the code space exactly. Returns the total table
+    /// size used. Each symbol is written once per code length and the filled part doubles as the length grows, so the
+    /// root costs a store per symbol plus vector copies instead of a strided fill per symbol.
+    /// </summary>
+    public static int BuildTable(Span<uint> rootTable, int rootBits, ReadOnlySpan<ushort> symbolsByLength, ReadOnlySpan<int> count)
+    {
+        // The largest table a complete code can need; everything below is indexed inside it.
+        _ = rootTable[(1 << rootBits) - 1];
+        ref uint table = ref MemoryMarshal.GetReference(rootTable);
+        ref ushort symbols = ref MemoryMarshal.GetReference(symbolsByLength);
+        int len = 1;
+        while (count[len] == 0) len++;
+        int left = count[len];
+        int end = 1 << len;
+        int code = 0;
+        int sym = 0;
+        while (len <= rootBits)
         {
-            for (; count[len] != 0; --count[len])
+            uint bits = (uint)len << 16;
+            for (; left != 0; --left)
             {
-                if (subKey == (ReverseBits16Lowest << 1))
+                Unsafe.Add(ref table, (nuint)(uint)code) = bits | Unsafe.Add(ref symbols, (nuint)(uint)sym);
+                sym++;
+                if (code == end - 1)
                 {
-                    tableOffset += tableSize;
-                    tableBits = NextTableBitSize(count, len, rootBits);
-                    tableSize = 1 << tableBits;
-                    totalSize += tableSize;
-                    subKey = Reverse16(key);
-                    key += keyStep;
-                    rootTable[subKey] = Make(tableBits + rootBits, tableOffset - subKey);
-                    subKey = 0;
+                    // The last code of a complete code is all ones.
+                    for (; len < rootBits; len++)
+                    {
+                        Double(ref table, end);
+                        end <<= 1;
+                    }
+                    return end;
                 }
-                uint code = Make(len - rootBits, symbolsByLength[symIdx++]);
-                Replicate(rootTable, tableOffset + Reverse16(subKey), step, tableSize, code);
-                subKey += subKeyStep;
+                code = NextCode(code, end);
             }
-            step <<= 1;
-            subKeyStep >>= 1;
+            do
+            {
+                len++;
+                if (len <= rootBits)
+                {
+                    Double(ref table, end);
+                    end <<= 1;
+                }
+                left = count[len];
+            } while (left == 0);
         }
-        return totalSize;
+
+        int rootMask = (1 << rootBits) - 1;
+        int prefix = -1;
+        int start = 0;
+        end = 1 << rootBits;
+        for (;;)
+        {
+            if ((code & rootMask) != prefix)
+            {
+                // A new second-level table, wide enough for every remaining code below this root entry.
+                prefix = code & rootMask;
+                start = end;
+                int subBits = len - rootBits;
+                int used = left;
+                while (used < 1 << subBits)
+                {
+                    subBits++;
+                    used = (used << 1) + count[rootBits + subBits];
+                }
+                end = start + (1 << subBits);
+                _ = rootTable[end - 1];
+                Unsafe.Add(ref table, (nuint)(uint)prefix) = Make(subBits + rootBits, start - prefix);
+            }
+            uint entry = Make(len - rootBits, Unsafe.Add(ref symbols, (nuint)(uint)sym));
+            sym++;
+            for (int i = start + (code >> rootBits); i < end; i += 1 << (len - rootBits)) Unsafe.Add(ref table, (nuint)(uint)i) = entry;
+            if (code == (1 << len) - 1) return end;
+            code = NextCode(code, 1 << len);
+            --left;
+            while (left == 0) left = count[++len];
+        }
     }
 
     /// <summary>Builds the table for a "simple" prefix code with 1..4 symbols. Returns table size (256).</summary>
@@ -274,11 +302,13 @@ internal static class HuffmanTable
                 tableSize = 8;
                 break;
         }
-        while (tableSize != goalSize)
+        if (tableSize == 1)
         {
-            table.Slice(0, tableSize).CopyTo(table.Slice(tableSize));
-            tableSize <<= 1;
+            table.Slice(0, goalSize).Fill(table[0]);
+            return goalSize;
         }
+        _ = table[goalSize - 1];
+        for (; tableSize != goalSize; tableSize <<= 1) Double(ref MemoryMarshal.GetReference(table), tableSize);
         return goalSize;
     }
 }

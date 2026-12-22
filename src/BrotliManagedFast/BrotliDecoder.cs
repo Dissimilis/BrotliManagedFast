@@ -23,6 +23,25 @@ public struct BrotliDecoder : IDisposable
         _rejectTrailing = options?.RejectTrailingData ?? false;
     }
 
+    /// <summary>
+    /// A decoder over the thread's idle core, for callers that own it from start to finish and end with
+    /// <see cref="ReturnCore"/>. Not for a decoder a caller can copy: a stale copy would share the core with its next user.
+    /// </summary>
+    internal static BrotliDecoder RentCore(BrotliDecompressionOptions? options)
+    {
+        var decoder = new BrotliDecoder(options);
+        decoder._core = DecoderCore.Rent(options);
+        return decoder;
+    }
+
+    /// <summary>Hands the core of a decoder from <see cref="RentCore"/> back to the current thread.</summary>
+    internal void ReturnCore()
+    {
+        DecoderCore? core = _core;
+        _core = null;
+        if (core != null) DecoderCore.Return(core);
+    }
+
     private DecoderCore Core
     {
         get
@@ -104,9 +123,15 @@ public struct BrotliDecoder : IDisposable
     /// <summary>One-shot decompression into a caller-provided buffer with options.</summary>
     public static bool TryDecompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten, BrotliDecompressionOptions? options)
     {
-        using var decoder = new BrotliDecoder(options);
-        OperationStatus status = decoder.Decompress(source, destination, out _, out bytesWritten, isFinalBlock: true);
-        return status == OperationStatus.Done;
+        BrotliDecoder decoder = RentCore(options);
+        try
+        {
+            return decoder.Decompress(source, destination, out _, out bytesWritten, isFinalBlock: true) == OperationStatus.Done;
+        }
+        finally
+        {
+            decoder.ReturnCore();
+        }
     }
 
     /// <summary>Decompresses a complete stream into a new array. Throws <see cref="InvalidDataException"/> for corrupt input.</summary>
@@ -121,25 +146,32 @@ public struct BrotliDecoder : IDisposable
     public static void Decompress(ReadOnlySpan<byte> source, IBufferWriter<byte> output, BrotliDecompressionOptions? options = null)
     {
         if (output is null) throw new ArgumentNullException(nameof(output));
-        using var decoder = new BrotliDecoder(options);
-        int offset = 0;
-        for (;;)
+        BrotliDecoder decoder = RentCore(options);
+        try
         {
-            Span<byte> dst = output.GetSpan(Math.Max(256, Math.Min(1 << 16, source.Length - offset + 1)));
-            OperationStatus status = decoder.Decompress(source.Slice(offset), dst, out int consumed, out int written, isFinalBlock: true);
-            output.Advance(written);
-            offset += consumed;
-            switch (status)
+            int offset = 0;
+            for (;;)
             {
-                case OperationStatus.Done:
-                    return;
-                case OperationStatus.DestinationTooSmall:
-                    continue;
-                case OperationStatus.NeedMoreData:
-                    throw new InvalidDataException("Truncated Brotli stream.");
-                default:
-                    throw new InvalidDataException($"Invalid Brotli stream: {decoder.LastError}.");
+                Span<byte> dst = output.GetSpan(Math.Max(256, Math.Min(1 << 16, source.Length - offset + 1)));
+                OperationStatus status = decoder.Decompress(source.Slice(offset), dst, out int consumed, out int written, isFinalBlock: true);
+                output.Advance(written);
+                offset += consumed;
+                switch (status)
+                {
+                    case OperationStatus.Done:
+                        return;
+                    case OperationStatus.DestinationTooSmall:
+                        continue;
+                    case OperationStatus.NeedMoreData:
+                        throw new InvalidDataException("Truncated Brotli stream.");
+                    default:
+                        throw new InvalidDataException($"Invalid Brotli stream: {decoder.LastError}.");
+                }
             }
+        }
+        finally
+        {
+            decoder.ReturnCore();
         }
     }
 }

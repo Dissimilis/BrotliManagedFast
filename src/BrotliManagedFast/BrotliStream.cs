@@ -74,7 +74,7 @@ public sealed class BrotliStream : Stream
                 break;
             case CompressionMode.Decompress:
                 if (!stream.CanRead) throw new ArgumentException("Stream is not readable.", nameof(stream));
-                _decoder = new BrotliDecoder(decompressionOptions);
+                _decoder = BrotliDecoder.RentCore(decompressionOptions);
                 _rejectTrailingData = decompressionOptions?.RejectTrailingData ?? false;
                 _pool = decompressionOptions?.Pool ?? ArrayPool<byte>.Shared;
                 break;
@@ -528,7 +528,7 @@ public sealed class BrotliStream : Stream
                 {
                     _stream = null;
                     _encoder.Dispose();
-                    _decoder.Dispose();
+                    ReleaseDecoder();
                     if (_buffer.Length != 0)
                     {
                         _pool.Return(_buffer);
@@ -572,7 +572,7 @@ public sealed class BrotliStream : Stream
             {
                 _stream = null;
                 _encoder.Dispose();
-                _decoder.Dispose();
+                ReleaseDecoder();
                 if (_buffer.Length != 0)
                 {
                     _pool.Return(_buffer);
@@ -580,6 +580,13 @@ public sealed class BrotliStream : Stream
                 }
             }
         }
+    }
+
+    /// <summary>Keeps the decoder for the thread's next stream, unless a read still in flight holds on to it.</summary>
+    private void ReleaseDecoder()
+    {
+        if (Volatile.Read(ref _activeAsync) == 0) _decoder.ReturnCore();
+        else _decoder.Dispose();
     }
 
     private static void ValidateArgs(byte[] buffer, int offset, int count)

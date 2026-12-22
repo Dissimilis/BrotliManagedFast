@@ -64,13 +64,13 @@ internal sealed class DecoderCore
 
     private const int RingBufferSlack = 64;
 
-    // ---- configuration
-    private readonly int _maxWindowBits;
-    private readonly bool _allowLargeWindow;
-    private readonly long _maxOutputLength;
-    private readonly byte[]? _prefixDictionary;
-    private readonly int _prefixDictionarySize;
-    private readonly ArrayPool<byte> _pool;
+    // ---- configuration (Configure)
+    private int _maxWindowBits;
+    private bool _allowLargeWindow;
+    private long _maxOutputLength;
+    private byte[]? _prefixDictionary;
+    private int _prefixDictionarySize;
+    private ArrayPool<byte> _pool = ArrayPool<byte>.Shared;
 
     // ---- bit reader carry (at most 7 bits between calls)
     private ulong _acc;
@@ -120,6 +120,10 @@ internal sealed class DecoderCore
     private readonly HuffmanGroup _distanceGroup = new HuffmanGroup();
     private readonly byte[] _distExtraBits = new byte[1200];
     private readonly int[] _distOffset = new int[1200];
+    // The parameters _distExtraBits and _distOffset hold.
+    private int _lutPostfixBits = -1;
+    private int _lutDirectCodes;
+    private int _lutAlphabetSize;
 
     // ---- command decoding
     private bool _trivialLiteralContext;
@@ -168,7 +172,9 @@ internal sealed class DecoderCore
     private readonly int[] _codeLengthHisto = new int[Constants.HuffmanMaxCodeLength + 1];
     private readonly uint[] _clcTable = new uint[1 << Constants.HuffmanMaxCodeLengthCodeLength];
     private readonly ushort[] _simpleSymbols = new ushort[4];
-    private readonly byte[] _codeLengths = new byte[1200];
+    /// <summary>The symbols with a code read so far, each as (code length &lt;&lt; 16) | symbol, in symbol order.</summary>
+    private readonly uint[] _codedSymbols = new uint[1200];
+    private int _numCodedSymbols;
     private readonly ushort[] _sortedSymbols = new ushort[1200];
     private readonly uint[] _contextMapTable = new uint[Constants.HuffmanMaxSize272];
     private int _htreeIndex;
@@ -253,11 +259,16 @@ internal sealed class DecoderCore
             Release(ref LongMass, ref _massRented);
         }
 
+        /// <summary>Returns the tables if a stream with many trees grew them beyond what an idle decoder should hold.</summary>
+        public void ReleaseLargeBuffers()
+        {
+            if (Codes.Length > MaxIdleTableEntries || SavedSymbols.Length > MaxIdleTableEntries) ReleaseBuffers();
+        }
+
         /// <summary>Rebuilds every table with the width chosen from the saved trees; returns the total size.</summary>
         public int Rebuild()
         {
             int offset = 0;
-            Span<int> count = stackalloc int[Constants.HuffmanMaxCodeLength + 1];
             for (int t = 0; t < NumHtrees; t++)
             {
                 Span<ushort> symbols = SavedSymbols.AsSpan(t * AlphabetSizeLimit, AlphabetSizeLimit);
@@ -268,8 +279,7 @@ internal sealed class DecoderCore
                 }
                 else
                 {
-                    SavedCounts.AsSpan(t * (Constants.HuffmanMaxCodeLength + 1), Constants.HuffmanMaxCodeLength + 1).CopyTo(count);
-                    size = HuffmanTable.BuildTable(Codes.AsSpan(offset), RootBits, symbols, count);
+                    size = HuffmanTable.BuildTable(Codes.AsSpan(offset), RootBits, symbols, SavedCounts.AsSpan(t * (Constants.HuffmanMaxCodeLength + 1), Constants.HuffmanMaxCodeLength + 1));
                 }
                 HtreeOffsets[t] = offset;
                 offset += size;
@@ -280,17 +290,58 @@ internal sealed class DecoderCore
 
     public DecoderCore(BrotliDecompressionOptions? options)
     {
+        Configure(options);
+        Reset();
+    }
+
+    /// <summary>
+    /// One idle decoder per thread, for the callers that own a decoder from start to finish (the one-shot methods and
+    /// <see cref="BrotliStream"/>): building one is most of the time a small payload takes. Taken out of the slot while
+    /// in use, so nested use on one thread gets a decoder of its own.
+    /// </summary>
+    [ThreadStatic]
+    private static DecoderCore? t_idle;
+
+    /// <summary>Tables above this many entries go back to the pool with the decoder instead of staying on the thread.</summary>
+    private const int MaxIdleTableEntries = 1 << 14;
+
+    /// <summary>The thread's idle decoder, or a new one. Hand it back with <see cref="Return"/>.</summary>
+    public static DecoderCore Rent(BrotliDecompressionOptions? options)
+    {
+        DecoderCore? core = t_idle;
+        if (core == null) return new DecoderCore(options);
+        t_idle = null;
+        core.Configure(options);
+        return core;
+    }
+
+    /// <summary>Takes back a decoder from <see cref="Rent"/>, which the caller must not touch again.</summary>
+    public static void Return(DecoderCore core)
+    {
+        if (t_idle != null)
+        {
+            core.Dispose();
+            return;
+        }
+        core.Reset();
+        core._prefixDictionary = null;
+        core._pool = ArrayPool<byte>.Shared;
+        core._literalGroup.ReleaseLargeBuffers();
+        core._insertCopyGroup.ReleaseLargeBuffers();
+        core._distanceGroup.ReleaseLargeBuffers();
+        t_idle = core;
+    }
+
+    private void Configure(BrotliDecompressionOptions? options)
+    {
         options ??= BrotliDecompressionOptions.Default;
         _maxWindowBits = options.MaxWindowLog;
         _allowLargeWindow = options.MaxWindowLog > Constants.MaxWindowBits;
         _maxOutputLength = options.MaxOutputLength;
         _pool = options.Pool ?? ArrayPool<byte>.Shared;
-        if (options.Dictionary is { Length: > 0 } dict)
-        {
-            _prefixDictionary = dict.Bytes;
-            _prefixDictionarySize = dict.Length;
-        }
-        Reset();
+        bool hasDictionary = options.Dictionary is { Length: > 0 };
+        _prefixDictionary = hasDictionary ? options.Dictionary!.Bytes : null;
+        _prefixDictionarySize = hasDictionary ? options.Dictionary!.Length : 0;
     }
 
     public BrotliDecoderError LastError => _error;
@@ -336,6 +387,7 @@ internal sealed class DecoderCore
         _metaBlockRemainingLen = 0;
         _tailLength = 0;
         _outputHint = 0;
+        _tailOverran = false;
     }
 
     public void Dispose()
@@ -1092,7 +1144,7 @@ internal sealed class DecoderCore
         _repeat = 0;
         if (codeLen != 0)
         {
-            _codeLengths[_symbol] = (byte)codeLen;
+            _codedSymbols[_numCodedSymbols++] = ((uint)codeLen << 16) | (uint)_symbol;
             _prevCodeLen = codeLen;
             _space -= 32768u >> codeLen;
             _codeLengthHisto[codeLen]++;
@@ -1131,7 +1183,7 @@ internal sealed class DecoderCore
         if (_repeatCodeLen != 0)
         {
             int last = _symbol + repeatDelta;
-            for (int s = _symbol; s < last; s++) _codeLengths[s] = (byte)_repeatCodeLen;
+            for (int s = _symbol; s < last; s++) _codedSymbols[_numCodedSymbols++] = ((uint)_repeatCodeLen << 16) | (uint)s;
             _symbol = last;
             _space -= (uint)repeatDelta << (15 - _repeatCodeLen);
             _codeLengthHisto[_repeatCodeLen] += repeatDelta;
@@ -1140,6 +1192,94 @@ internal sealed class DecoderCore
         {
             _symbol += repeatDelta;
         }
+    }
+
+    /// <summary>
+    /// As <see cref="ReadSymbolCodeLengths"/>, with the bit window and the counters in locals, while eight input bytes
+    /// are left for a refill. Leaves the fields as the checked loop would, which finishes the code if this did not.
+    /// </summary>
+    private void ReadSymbolCodeLengthsFast(ref BitReader br, int alphabetSize)
+    {
+        ref byte input = ref br.InputRef;
+        int lastRefill = br.Pos + br.RemainingBytes - 8;
+        if (br.Pos > lastRefill) return;
+        LoadWindow(ref br, out ulong bitbuf, out int bitsleft, out int inPos);
+        ref uint table = ref ArrayRef(_clcTable);
+        ref uint coded = ref ArrayRef(_codedSymbols);
+        ref int histo = ref ArrayRef(_codeLengthHisto);
+        int symbol = _symbol;
+        int numCoded = _numCodedSymbols;
+        uint space = _space;
+        int prevCodeLen = _prevCodeLen;
+        int repeat = _repeat;
+        int repeatCodeLen = _repeatCodeLen;
+        while (symbol < alphabetSize && space > 0)
+        {
+            // Five bits of code and three of repeat count at most.
+            if (bitsleft < 8)
+            {
+                if (inPos > lastRefill) break;
+                Refill(ref input, ref bitbuf, ref bitsleft, ref inPos);
+            }
+            uint e = Unsafe.Add(ref table, (nuint)((uint)bitbuf & ((1u << Constants.HuffmanMaxCodeLengthCodeLength) - 1)));
+            int n = (int)(e >> 16);
+            uint codeLen = e & 0xFFFF;
+            bitbuf >>= n;
+            bitsleft -= n;
+            if (codeLen < Constants.RepeatPreviousCodeLength)
+            {
+                repeat = 0;
+                if (codeLen != 0)
+                {
+                    Unsafe.Add(ref coded, (nuint)(uint)numCoded) = (codeLen << 16) | (uint)symbol;
+                    numCoded++;
+                    prevCodeLen = (int)codeLen;
+                    space -= 32768u >> (int)codeLen;
+                    Unsafe.Add(ref histo, (nuint)codeLen)++;
+                }
+                symbol++;
+                continue;
+            }
+            int extraBits = (int)codeLen - 14;
+            int newLen = codeLen == Constants.RepeatPreviousCodeLength ? prevCodeLen : 0;
+            int delta = (int)ReadBits(extraBits, ref bitbuf, ref bitsleft);
+            if (repeatCodeLen != newLen)
+            {
+                repeat = 0;
+                repeatCodeLen = newLen;
+            }
+            int oldRepeat = repeat;
+            if (repeat > 0) repeat = (repeat - 2) << extraBits;
+            repeat += delta + 3;
+            delta = repeat - oldRepeat;
+            if (symbol + delta > alphabetSize)
+            {
+                symbol = alphabetSize;
+                space = 0xFFFFF;
+                break;
+            }
+            if (repeatCodeLen != 0)
+            {
+                for (int last = symbol + delta; symbol < last; symbol++)
+                {
+                    Unsafe.Add(ref coded, (nuint)(uint)numCoded) = ((uint)repeatCodeLen << 16) | (uint)symbol;
+                    numCoded++;
+                }
+                space -= (uint)delta << (15 - repeatCodeLen);
+                Unsafe.Add(ref histo, (nuint)(uint)repeatCodeLen) += delta;
+            }
+            else
+            {
+                symbol += delta;
+            }
+        }
+        _symbol = symbol;
+        _numCodedSymbols = numCoded;
+        _space = space;
+        _prevCodeLen = prevCodeLen;
+        _repeat = repeat;
+        _repeatCodeLen = repeatCodeLen;
+        StoreWindow(ref br, bitbuf, bitsleft, inPos);
     }
 
     private DecodeResult ReadSymbolCodeLengths(ref BitReader br, int alphabetSize)
@@ -1279,7 +1419,7 @@ internal sealed class DecoderCore
                     if (r != DecodeResult.Success) return r;
                     HuffmanTable.BuildCodeLengthsTable(_clcTable, _codeLengthCodeLengths, _codeLengthHisto);
                     Array.Clear(_codeLengthHisto, 0, _codeLengthHisto.Length);
-                    Array.Clear(_codeLengths, 0, alphabetSizeLimit);
+                    _numCodedSymbols = 0;
                     _symbol = 0;
                     _prevCodeLen = Constants.InitialRepeatedCodeLength;
                     _repeat = 0;
@@ -1291,32 +1431,39 @@ internal sealed class DecoderCore
 
                 case HuffmanSubstate.LengthSymbols:
                 {
+                    ReadSymbolCodeLengthsFast(ref br, alphabetSizeLimit);
                     DecodeResult r = ReadSymbolCodeLengths(ref br, alphabetSizeLimit);
                     if (r != DecodeResult.Success) return r;
                     if (_space != 0) return Fail(BrotliDecoderError.HuffmanSpace);
-                    // Counting sort of symbols by (length, symbol).
-                    Span<int> offsets = stackalloc int[Constants.HuffmanMaxCodeLength + 2];
-                    int acc = 0;
+                    // Counting sort of the coded symbols by (length, symbol), straight into the saved copy if there is one.
+                    int[] count = _codeLengthHisto;
+                    Span<ushort> sorted = saveTo != null
+                        ? saveTo.SavedSymbols.AsSpan(saveIndex * saveTo.AlphabetSizeLimit, saveTo.AlphabetSizeLimit)
+                        : _sortedSymbols;
+                    Span<int> offsets = stackalloc int[Constants.HuffmanMaxCodeLength + 1];
+                    int total = 0;
                     for (int len = 1; len <= Constants.HuffmanMaxCodeLength; len++)
                     {
-                        offsets[len] = acc;
-                        acc += _codeLengthHisto[len];
+                        offsets[len] = total;
+                        total += count[len];
                     }
-                    for (int s = 0; s < alphabetSizeLimit; s++)
+                    ref uint coded = ref ArrayRef(_codedSymbols);
+                    ref int offset = ref MemoryMarshal.GetReference(offsets);
+                    ref ushort dst = ref MemoryMarshal.GetReference(sorted.Slice(0, total));
+                    for (int k = 0; k < total; k++)
                     {
-                        int len = _codeLengths[s];
-                        if (len != 0) _sortedSymbols[offsets[len]++] = (ushort)s;
+                        uint c = Unsafe.Add(ref coded, (nuint)(uint)k);
+                        ref int o = ref Unsafe.Add(ref offset, (nuint)(c >> 16));
+                        Unsafe.Add(ref dst, (nuint)(uint)o) = (ushort)c;
+                        o++;
                     }
-                    Span<int> count = stackalloc int[Constants.HuffmanMaxCodeLength + 1];
-                    for (int len = 0; len <= Constants.HuffmanMaxCodeLength; len++) count[len] = _codeLengthHisto[len];
                     if (saveTo != null)
                     {
-                        _sortedSymbols.AsSpan(0, acc).CopyTo(saveTo.SavedSymbols.AsSpan(saveIndex * saveTo.AlphabetSizeLimit));
-                        count.CopyTo(saveTo.SavedCounts.AsSpan(saveIndex * (Constants.HuffmanMaxCodeLength + 1)));
+                        count.AsSpan().CopyTo(saveTo.SavedCounts.AsSpan(saveIndex * (Constants.HuffmanMaxCodeLength + 1)));
                         saveTo.SavedKind[saveIndex] = -1;
                         saveTo.LongMass[saveIndex] = HuffmanTable.LongMass(count);
                     }
-                    tableSize = HuffmanTable.BuildTable(table.AsSpan(tableOffset), HuffmanTable.RootBits, _sortedSymbols, count);
+                    tableSize = HuffmanTable.BuildTable(table.AsSpan(tableOffset), HuffmanTable.RootBits, sorted, count);
                     _huffSubstate = HuffmanSubstate.None;
                     return DecodeResult.Success;
                 }
@@ -1554,6 +1701,11 @@ internal sealed class DecoderCore
 
     private void DetectTrivialLiteralBlockTypes()
     {
+        if (_numLiteralHtrees == 1)
+        {
+            for (int i = 0; i < 8; ++i) _trivialLiteralContexts[i] = uint.MaxValue;
+            return;
+        }
         for (int i = 0; i < 8; ++i) _trivialLiteralContexts[i] = 0;
         for (int i = 0; i < _numBlockTypes[0]; i++)
         {
@@ -1617,6 +1769,11 @@ internal sealed class DecoderCore
         int npostfix = _distancePostfixBits;
         int ndirect = _numDirectDistanceCodes;
         int alphabetSizeLimit = _distanceGroup.AlphabetSizeLimit;
+        // Nearly every metablock uses the same parameters as the one before it.
+        if (_lutPostfixBits == npostfix && _lutDirectCodes == ndirect && _lutAlphabetSize == alphabetSizeLimit) return;
+        _lutPostfixBits = npostfix;
+        _lutDirectCodes = ndirect;
+        _lutAlphabetSize = alphabetSizeLimit;
         int postfix = 1 << npostfix;
         int bits = 1;
         int half = 0;
@@ -2367,6 +2524,59 @@ internal sealed class DecoderCore
         return DecodeResult.Success;
     }
 
+    private DecodeResult RunFastLoop(ref BitReader br) => _literalGroup.RootBits == Constants.HuffmanTableMaxBits
+        ? (_insertCopyGroup.RootBits == Constants.HuffmanTableMaxBits ? FastLoop<Root10, Root10>(ref br) : FastLoop<Root10, Root8>(ref br))
+        : (_insertCopyGroup.RootBits == Constants.HuffmanTableMaxBits ? FastLoop<Root8, Root10>(ref br) : FastLoop<Root8, Root8>(ref br));
+
+    /// <summary>Zero bytes after the input's tail in <see cref="_paddedTail"/>: the fast loop's guard and room for a run of literals.</summary>
+    private const int TailPadding = 192;
+    private readonly byte[] _paddedTail = new byte[FastLoopGuard + TailPadding];
+    /// <summary>The input ended inside a metablock once, so it arrives in pieces: leave their tails to the checked loop.</summary>
+    private bool _tailOverran;
+
+    /// <summary>
+    /// Runs the fast loop over the last bytes of the input, copied in front of zero padding so that its unchecked
+    /// reads stay inside the array. A small payload is mostly tail. If the loop used padding bits as data, the input
+    /// ends inside the metablock: everything is put back and the checked loop finds out how far it really goes.
+    /// Only before the ring buffer first wraps, since what is decoded past the end overwrites the bytes ahead of the
+    /// position, which later hold the oldest part of the window.
+    /// </summary>
+    private DecodeResult RunFastTail(ref BitReader br)
+    {
+        int real = br.RemainingBytes;
+        byte[] padded = _paddedTail;
+        br.PeekRaw(real).CopyTo(padded);
+        Array.Clear(padded, real, FastLoopGuard - real);
+
+        int pos = _pos, loopCounter = _loopCounter, distanceCode = _distanceCode, distanceContext = _distanceContext;
+        int copyLength = _copyLength, distHtreeIndex = _distHtreeIndex, remaining = _metaBlockRemainingLen;
+        int maxDistance = _maxDistance, distRbIdx = _distRbIdx, dictOffset = _dictCopyOffset, dictRemaining = _dictCopyRemaining;
+        int blockLen0 = _blockLength[0], blockLen1 = _blockLength[1], blockLen2 = _blockLength[2];
+        int d0 = _distRb[0], d1 = _distRb[1], d2 = _distRb[2], d3 = _distRb[3];
+
+        var tail = new BitReader(padded.AsSpan(0, real + TailPadding), br.Acc, br.AccBits, 0);
+        DecodeResult result = RunFastLoop(ref tail);
+
+        // Hand the padding back from the top of the window; if there is not enough of it there, some was decoded.
+        int taken = Math.Min(tail.Pos, real);
+        int bits = tail.AccBits - ((tail.Pos - taken) << 3);
+        if (bits >= 0)
+        {
+            br.SetState(bits == 64 ? tail.Acc : tail.Acc & ((1UL << bits) - 1), bits, br.Pos + taken);
+            return result;
+        }
+
+        _tailOverran = true;
+        _state = State.CommandBegin;
+        _error = BrotliDecoderError.None;
+        _pos = pos; _loopCounter = loopCounter; _distanceCode = distanceCode; _distanceContext = distanceContext;
+        _copyLength = copyLength; _distHtreeIndex = distHtreeIndex; _metaBlockRemainingLen = remaining;
+        _maxDistance = maxDistance; _distRbIdx = distRbIdx; _dictCopyOffset = dictOffset; _dictCopyRemaining = dictRemaining;
+        _blockLength[0] = blockLen0; _blockLength[1] = blockLen1; _blockLength[2] = blockLen2;
+        _distRb[0] = d0; _distRb[1] = d1; _distRb[2] = d2; _distRb[3] = d3;
+        return DecodeResult.Success;
+    }
+
     private DecodeResult ProcessCommands(ref BitReader br)
     {
         int pos = _pos;
@@ -2383,9 +2593,20 @@ internal sealed class DecoderCore
         if (_state == State.CommandBegin && _blockLength[1] != 0 && br.RemainingBytes >= FastLoopGuard)
         {
             _pos = pos;
-            DecodeResult fr = _literalGroup.RootBits == Constants.HuffmanTableMaxBits
-                ? (_insertCopyGroup.RootBits == Constants.HuffmanTableMaxBits ? FastLoop<Root10, Root10>(ref br) : FastLoop<Root10, Root8>(ref br))
-                : (_insertCopyGroup.RootBits == Constants.HuffmanTableMaxBits ? FastLoop<Root8, Root10>(ref br) : FastLoop<Root8, Root8>(ref br));
+            DecodeResult fr = RunFastLoop(ref br);
+            if (fr != DecodeResult.Success) return fr;
+            pos = _pos;
+            i = _loopCounter;
+            if (_state != State.CommandBegin && _state != State.CommandInner
+                && _state != State.CommandPostDecodeLiterals && _state != State.CommandPostWrapCopy)
+            {
+                return DecodeResult.Success;
+            }
+        }
+        if (_state == State.CommandBegin && _blockLength[1] != 0 && !_tailOverran && _rbRoundtrips == 0 && br.RemainingBytes < FastLoopGuard)
+        {
+            _pos = pos;
+            DecodeResult fr = RunFastTail(ref br);
             if (fr != DecodeResult.Success) return fr;
             pos = _pos;
             i = _loopCounter;
