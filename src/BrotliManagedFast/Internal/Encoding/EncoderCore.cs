@@ -1271,7 +1271,8 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         ref byte bufRef = ref bufRef0;
         if (default(THash).TagSlots != 0)
         {
-            TaggedSearch<THash>(ref bucket, h, (byte)(key >> (_hashShift - 8)), n, vpos, idx, cur, maxLen, minCand, ref bestLen, ref bestDist, ref bestScore);
+            // An empty bucket has nothing but what the pooled tables held before.
+            if (n != 0) TaggedSearch<THash>(ref bucket, h, (byte)(key >> (_hashShift - 8)), n, vpos, idx, cur, maxLen, minCand, ref bestLen, ref bestDist, ref bestScore);
             slots = 0;
         }
         // Newest-first: the byte-at-bestLen filter below relies on the nearest equal-length candidate coming first.
