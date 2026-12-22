@@ -539,15 +539,12 @@ internal static class MetaBlockBuilder
         public int HistogramLength;
         public BlockSplit Split = null!;
         public BlockTypeCodeCalculator TypeCalc;
-        public byte[] TypeDepths = new byte[Constants.MaxBlockTypeSymbols];
-        public ushort[] TypeBits = new ushort[Constants.MaxBlockTypeSymbols];
-        public byte[] LengthDepths = new byte[Constants.NumBlockLengthSymbols];
-        public ushort[] LengthBits = new ushort[Constants.NumBlockLengthSymbols];
+        // Prefix codes as (depth << 16) | bits: block types, block lengths, and one entry per symbol per histogram.
+        public uint[] TypeCodes = Array.Empty<uint>();
+        public uint[] LengthCodes = Array.Empty<uint>();
+        public uint[] Codes = Array.Empty<uint>();
         public int BlockIx;
         public uint BlockLen;
-        public int EntropyIx;
-        public byte[] Depths = Array.Empty<byte>();
-        public ushort[] Bits = Array.Empty<ushort>();
 
         public void Init(int histogramLength, BlockSplit split)
         {
@@ -556,23 +553,24 @@ internal static class MetaBlockBuilder
             TypeCalc = BlockTypeCodeCalculator.Create();
             BlockIx = 0;
             BlockLen = split.NumBlocks == 0 ? 0 : split.Lengths[0];
-            EntropyIx = 0;
         }
 
         private void StoreBlockSwitch(uint blockLen, int blockType, bool isFirstBlock, BitWriter w)
         {
             int typecode = TypeCalc.Next(blockType);
-            if (!isFirstBlock) w.WriteBits(TypeDepths[typecode], TypeBits[typecode]);
+            if (!isFirstBlock) w.WriteCode(TypeCodes[typecode]);
             int lencode = BlockLengthPrefixCode(blockLen);
             int nExtra = Constants.BlockLengthExtraBits[lencode];
             uint extra = blockLen - (uint)Constants.BlockLengthOffset[lencode];
-            w.WriteBits(LengthDepths[lencode], LengthBits[lencode]);
+            w.WriteCode(LengthCodes[lencode]);
             w.WriteBits(nExtra, extra);
         }
 
         public void BuildAndStoreBlockSwitchEntropyCodes(BitWriter w)
         {
             int numTypes = Split.NumTypes;
+            StoreVarLenUint8(numTypes - 1, w);
+            if (numTypes <= 1) return;
             var typeHisto = new uint[numTypes + 2];
             var lengthHisto = new uint[Constants.NumBlockLengthSymbols];
             var calc = BlockTypeCodeCalculator.Create();
@@ -582,38 +580,20 @@ internal static class MetaBlockBuilder
                 if (i != 0) ++typeHisto[typeCode];
                 ++lengthHisto[BlockLengthPrefixCode(Split.Lengths[i])];
             }
-            StoreVarLenUint8(numTypes - 1, w);
-            if (numTypes > 1)
-            {
-                HuffmanEncoder.BuildAndStoreHuffmanTree(typeHisto, numTypes + 2, numTypes + 2, TypeDepths, TypeBits, w);
-                HuffmanEncoder.BuildAndStoreHuffmanTree(lengthHisto, Constants.NumBlockLengthSymbols, Constants.NumBlockLengthSymbols, LengthDepths, LengthBits, w);
-                StoreBlockSwitch(Split.Lengths[0], Split.Types[0], true, w);
-            }
+            TypeCodes = new uint[numTypes + 2];
+            LengthCodes = new uint[Constants.NumBlockLengthSymbols];
+            HuffmanEncoder.BuildAndStoreHuffmanTree(typeHisto, numTypes + 2, TypeCodes, w);
+            HuffmanEncoder.BuildAndStoreHuffmanTree(lengthHisto, Constants.NumBlockLengthSymbols, LengthCodes, w);
+            StoreBlockSwitch(Split.Lengths[0], Split.Types[0], true, w);
         }
 
         public void BuildAndStoreEntropyCodes(Histogram[] histograms, int histogramsSize, int alphabetSize, BitWriter w)
         {
-            int tableSize = histogramsSize * HistogramLength;
-            Depths = new byte[tableSize];
-            Bits = new ushort[tableSize];
-            var depth = new byte[HistogramLength];
-            var bits = new ushort[HistogramLength];
+            Codes = new uint[histogramsSize * HistogramLength];
             for (int i = 0; i < histogramsSize; ++i)
             {
-                Array.Clear(depth, 0, depth.Length);
-                Array.Clear(bits, 0, bits.Length);
-                HuffmanEncoder.BuildAndStoreHuffmanTree(histograms[i].Data, HistogramLength, alphabetSize, depth, bits, w);
-                depth.CopyTo(Depths, i * HistogramLength);
-                bits.CopyTo(Bits, i * HistogramLength);
+                HuffmanEncoder.BuildAndStoreHuffmanTree(histograms[i].Data.AsSpan(0, HistogramLength), alphabetSize, Codes.AsSpan(i * HistogramLength, HistogramLength), w);
             }
-        }
-
-        /// <summary>The prefix codes as (depth &lt;&lt; 16) | bits, one entry per symbol per histogram.</summary>
-        public uint[] CombinedCodes()
-        {
-            var codes = new uint[Depths.Length];
-            for (int i = 0; i < codes.Length; i++) codes[i] = Depths[i] == 0 ? 0 : ((uint)Depths[i] << 16) | Bits[i];
-            return codes;
         }
 
         /// <summary>
@@ -630,44 +610,13 @@ internal static class MetaBlockBuilder
             int lencode = BlockLengthPrefixCode(blockLen);
             int nExtra = Constants.BlockLengthExtraBits[lencode];
             uint extra = blockLen - (uint)Constants.BlockLengthOffset[lencode];
-            int typeDepth = TypeDepths[typecode];
-            int lenDepth = LengthDepths[lencode];
-            ulong v = TypeBits[typecode] | ((ulong)LengthBits[lencode] << typeDepth) | ((ulong)extra << (typeDepth + lenDepth));
+            uint typeCode = TypeCodes[typecode];
+            uint lengthCode = LengthCodes[lencode];
+            int typeDepth = (int)(typeCode >> 16);
+            int lenDepth = (int)(lengthCode >> 16);
+            ulong v = (typeCode & 0xFFFF) | ((ulong)(lengthCode & 0xFFFF) << typeDepth) | ((ulong)extra << (typeDepth + lenDepth));
             nBits = typeDepth + lenDepth + nExtra;
             return v;
-        }
-
-        public void StoreSymbol(int symbol, BitWriter w)
-        {
-            if (BlockLen == 0)
-            {
-                int blockIx = ++BlockIx;
-                uint blockLen = Split.Lengths[blockIx];
-                int blockType = Split.Types[blockIx];
-                BlockLen = blockLen;
-                EntropyIx = blockType * HistogramLength;
-                StoreBlockSwitch(blockLen, blockType, false, w);
-            }
-            --BlockLen;
-            int ix = EntropyIx + symbol;
-            w.WriteBits(Depths[ix], Bits[ix]);
-        }
-
-        public void StoreSymbolWithContext(int symbol, int context, uint[] contextMap, int contextBits, BitWriter w)
-        {
-            if (BlockLen == 0)
-            {
-                int blockIx = ++BlockIx;
-                uint blockLen = Split.Lengths[blockIx];
-                int blockType = Split.Types[blockIx];
-                BlockLen = blockLen;
-                EntropyIx = blockType << contextBits;
-                StoreBlockSwitch(blockLen, blockType, false, w);
-            }
-            --BlockLen;
-            int histoIx = (int)contextMap[EntropyIx + context];
-            int ix = histoIx * HistogramLength + symbol;
-            w.WriteBits(Depths[ix], Bits[ix]);
         }
     }
 
@@ -753,14 +702,14 @@ internal static class MetaBlockBuilder
         bool useRle = maxRunLengthPrefix > 0;
         w.WriteBits(1, useRle ? 1UL : 0UL);
         if (useRle) w.WriteBits(4, (ulong)(maxRunLengthPrefix - 1));
-        var depths = new byte[Constants.MaxContextMapSymbols];
-        var bits = new ushort[Constants.MaxContextMapSymbols];
-        HuffmanEncoder.BuildAndStoreHuffmanTree(histogram, numClusters + maxRunLengthPrefix, numClusters + maxRunLengthPrefix, depths, bits, w);
+        int alphabetSize = numClusters + maxRunLengthPrefix;
+        var codes = new uint[alphabetSize];
+        HuffmanEncoder.BuildAndStoreHuffmanTree(histogram.AsSpan(0, alphabetSize), alphabetSize, codes, w);
         for (int i = 0; i < numRleSymbols; ++i)
         {
             uint rleSymbol = rleSymbols[i] & kSymbolMask;
             uint extraBitsVal = rleSymbols[i] >> 9;
-            w.WriteBits(depths[rleSymbol], bits[rleSymbol]);
+            w.WriteCode(codes[rleSymbol]);
             if (rleSymbol > 0 && rleSymbol <= maxRunLengthPrefix) w.WriteBits((int)rleSymbol, extraBitsVal);
         }
         w.WriteBits(1, 1);   // inverse move-to-front
@@ -790,9 +739,9 @@ internal static class MetaBlockBuilder
 
         // The data. Codes as (depth << 16) | bits, each encoder's block state in locals, and the bits gathered in a
         // register and stored eight bytes at a time, so no write reads back what the previous one stored.
-        uint[] litCodesArr = literalEnc.CombinedCodes();
-        uint[] cmdCodesArr = commandEnc.CombinedCodes();
-        uint[] distCodesArr = distanceEnc.CombinedCodes();
+        uint[] litCodesArr = literalEnc.Codes;
+        uint[] cmdCodesArr = commandEnc.Codes;
+        uint[] distCodesArr = distanceEnc.Codes;
         int numLiterals = 0;
         for (int i = 0; i < numCommands; ++i) numLiterals += commands[i].InsertLength;
         int numBlocks = mb.LiteralSplit.NumBlocks + mb.CommandSplit.NumBlocks + mb.DistanceSplit.NumBlocks;

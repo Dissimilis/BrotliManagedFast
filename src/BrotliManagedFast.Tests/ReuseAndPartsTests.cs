@@ -161,6 +161,51 @@ public class ReuseAndPartsTests
     // ------------------------------------------------------------------ encoder
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(7)]
+    [InlineData(9)]
+    [InlineData(10)]
+    public void AStreamOfUnknownSizeGrowsItsBuffer(int quality)
+    {
+        foreach (int length in new[] { 0, 1, 7, 65_535, 65_536, 65_537, 400_000 })
+        {
+            byte[] data = Mixed(length);
+            foreach (int piece in new[] { 977, 70_000, int.MaxValue })
+            {
+                using var stream = new MemoryStream();
+                using (var brotli = new BrotliStream(stream, new BrotliCompressionOptions { Quality = quality }, leaveOpen: true))
+                {
+                    for (int at = 0; at < length; at += Math.Min(piece, length - at)) brotli.Write(data, at, Math.Min(piece, length - at));
+                }
+                Assert.True(data.AsSpan().SequenceEqual(Native(stream.ToArray(), length)), $"quality {quality}, {length} bytes by {piece}");
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(8)]
+    [InlineData(9)]
+    public void InputPastTheWindowSlidesTheBuffer(int quality)
+    {
+        byte[] data = Mixed(3_000_000);
+        foreach (int windowLog in new[] { 10, 16, 18 })
+        {
+            using var stream = new MemoryStream();
+            using (var brotli = new BrotliStream(stream, new BrotliCompressionOptions { Quality = quality, WindowLog = windowLog }, leaveOpen: true))
+            {
+                for (int at = 0; at < data.Length; at += 123_457) brotli.Write(data, at, Math.Min(123_457, data.Length - at));
+            }
+            Assert.True(data.AsSpan().SequenceEqual(Native(stream.ToArray(), data.Length)), $"window {windowLog}");
+        }
+    }
+
+    [Theory]
     [InlineData(5)]
     [InlineData(6)]
     [InlineData(7)]
@@ -188,6 +233,49 @@ public class ReuseAndPartsTests
             byte[] compressed = stream.ToArray();
             Assert.True(data.AsSpan().SequenceEqual(Native(compressed, data.Length)));
             Assert.Equal(expected ??= compressed, compressed);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(4)]
+    [InlineData(9)]
+    [InlineData(11)]
+    public void FlushesOfAnySizeRoundtrip(int quality)
+    {
+        byte[] data = Mixed(300_000);
+        using var stream = new MemoryStream();
+        using (var brotli = new BrotliStream(stream, new BrotliCompressionOptions { Quality = quality }, leaveOpen: true))
+        {
+            brotli.Flush();
+            int at = 0;
+            foreach (int n in new[] { 1, 0, 3, 200, 90_000, 5, 150_000, 1000 })
+            {
+                brotli.Write(data, at, n);
+                brotli.Flush();
+                at += n;
+            }
+            brotli.Write(data, at, data.Length - at);
+        }
+        Assert.True(data.AsSpan().SequenceEqual(Native(stream.ToArray(), data.Length)));
+    }
+
+    [Fact]
+    public void AnEncoderAfterAnAbandonedOneIsUnaffected()
+    {
+        byte[] data = Mixed(200_000);
+        foreach (int quality in new[] { 0, 1, 4, 5, 9, 11 })
+        {
+            var options = new BrotliCompressionOptions { Quality = quality };
+            byte[] expected = BrotliEncoder.Compress(data, options);
+            using (var abandoned = new BrotliEncoder(options))
+            {
+                abandoned.Compress(Corpus.Random(150_000, 9), new byte[100], out _, out _, isFinalBlock: false);
+                abandoned.Flush(new byte[100], out _);
+            }
+            Assert.False(BrotliEncoder.TryCompress(data, new byte[50], out _, options));
+            Assert.Equal(expected, BrotliEncoder.Compress(data, options));
         }
     }
 }

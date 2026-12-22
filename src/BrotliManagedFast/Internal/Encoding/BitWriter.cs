@@ -201,6 +201,39 @@ internal sealed class BitWriter : IDisposable
         _bitPos += nBits;
     }
 
+    /// <summary>Writes a prefix code entry, (depth &lt;&lt; 16) | bits.</summary>
+    public void WriteCode(uint code) => WriteBits((int)(code >> 16), code & 0xFFFF);
+
+    /// <summary>
+    /// Writes a sequence of code-length symbols (low byte), each followed by the extra bits above it: two after symbol
+    /// 16, three after 17. A symbol takes at most five bits.
+    /// </summary>
+    public void WriteCodeLengths(ReadOnlySpan<ushort> lengths, uint[] codes)
+    {
+        Reserve(lengths.Length + 16);
+        ref byte storage = ref MemoryMarshal.GetReference(_storage.AsSpan());
+        int bytePos = (int)(_bitPos >> 3);
+        int bits = (int)(_bitPos & 7);
+        ulong acc = Unsafe.Add(ref storage, (nuint)(uint)bytePos);
+        foreach (ushort entry in lengths)
+        {
+            int symbol = (byte)entry;
+            uint c = codes[symbol];
+            int depth = (int)(c >> 16);
+            acc |= (ulong)((c & 0xFFFF) | ((uint)(entry >> 8) << depth)) << bits;
+            bits += depth + (symbol < Constants.RepeatPreviousCodeLength ? 0 : symbol - 14);
+            if (bits >= 32)
+            {
+                Store64(ref Unsafe.Add(ref storage, (nuint)(uint)bytePos), acc);
+                bytePos += 4;
+                acc >>= 32;
+                bits -= 32;
+            }
+        }
+        Store64(ref Unsafe.Add(ref storage, (nuint)(uint)bytePos), acc);
+        _bitPos = ((long)bytePos << 3) + bits;
+    }
+
     /// <summary>Moves to the next byte boundary (padding with zero bits).</summary>
     public void JumpToByteBoundary()
     {

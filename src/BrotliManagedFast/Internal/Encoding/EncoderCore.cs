@@ -215,13 +215,12 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     private const int InsertLimitQuality2 = 16;
     private const int MaxCopyLength = (1 << 24) + 2117; // largest copy length code range (see RFC 7932 5)
 
-    private readonly BrotliCompressionOptions _options;
     private readonly QualityParams _q;
-    private readonly int _windowBits;
+    private int _windowBits;
     private readonly bool _largeWindow;
     private readonly long _maxCodableDistance;
     private readonly int _blockSize;
-    private readonly int _maxBackward;
+    private int _maxBackward;
     private readonly bool _concatenable;
     private readonly ArrayPool<byte> _pool;
 
@@ -236,7 +235,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
 
     // Qualities 0-2: one head entry per hash. Qualities 3+: buckets of recent positions.
     private int[] _head;
-    private readonly int _hashShift;
+    private int _hashShift;
     private int[] _buckets;
     private ushort[] _bucketNum;
     /// <summary>
@@ -270,7 +269,9 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     private int _numDistCandidates;
     private bool _prefetchBuckets;
     private int _hashBits;
-    private bool _symbolTablesReturned;
+    private bool _prepared;
+    /// <summary>Largest size the input buffer needs: the window and two blocks. It grows up to it with the input.</summary>
+    private long _bufCapacity;
     /// <summary>Never shrink the quick table below this: collisions cost more than the fill saves.</summary>
     private const int MinQuickHashBits = 10;
     private int _distPushed;
@@ -282,17 +283,17 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     private readonly byte[] _sdLengths = Array.Empty<byte>();
 
     private readonly int _quality;
-    private readonly long _sizeHint;
+    private long _sizeHint;
 
     // Quality 11
-    private readonly ZopfliParser? _zopfli;
+    private ZopfliParser? _zopfli;
     private readonly MetaBlockSplit? _mb;
     private readonly MetaBlockSplit? _greedyMb;
 
     private Command[] _commands;
     private int _numCommands;
 
-    private readonly BitWriter _writer;
+    private BitWriter _writer = null!;   // from Prepare
     private uint _pendingByte;
     private int _pendingBits;
     private bool _headerWritten;
@@ -303,34 +304,67 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     private int _outPos;
     private int _outLen;
 
-    // Rented, not allocated: these are 16 to 27 KB per encoder, and a one-shot call builds a whole
-    // encoder, so on a small payload this allocation was most of the operation. The pool hands back
-    // dirty memory. The histograms that accumulate are cleared per block against their alphabet
-    // size. The depth and bits arrays are not fully written when a tree has a single symbol, and
-    // packing does read those stale entries, but every consumer weights them by that symbol's
-    // histogram count, which is zero for exactly those entries, so none of them reaches the writer.
-    private readonly uint[] _litHisto = ArrayPool<uint>.Shared.Rent(Constants.NumLiteralSymbols);
-    private readonly uint[] _litHisto4 = ArrayPool<uint>.Shared.Rent(4 * Constants.NumLiteralSymbols);   // four stripes, merged per block
-    private readonly uint[] _cmdHisto = ArrayPool<uint>.Shared.Rent(Constants.NumCommandSymbols);
-    private readonly uint[] _distHisto = ArrayPool<uint>.Shared.Rent(Constants.DistanceAlphabetSize(0, 0, Constants.LargeMaxDistanceBits));
-    private readonly uint[] _litCode = ArrayPool<uint>.Shared.Rent(Constants.NumLiteralSymbols);       // (depth << 16) | bits
-    private readonly uint[] _cmdCode = ArrayPool<uint>.Shared.Rent(Constants.NumCommandSymbols);
-    private readonly uint[] _distCode = ArrayPool<uint>.Shared.Rent(Constants.DistanceAlphabetSize(0, 0, Constants.LargeMaxDistanceBits));
-    private readonly byte[] _litDepth = ArrayPool<byte>.Shared.Rent(Constants.NumLiteralSymbols);
-    private readonly ushort[] _litBits = ArrayPool<ushort>.Shared.Rent(Constants.NumLiteralSymbols);
-    private readonly byte[] _cmdDepth = ArrayPool<byte>.Shared.Rent(Constants.NumCommandSymbols);
-    private readonly ushort[] _cmdBits = ArrayPool<ushort>.Shared.Rent(Constants.NumCommandSymbols);
-    private readonly byte[] _distDepth = ArrayPool<byte>.Shared.Rent(Constants.DistanceAlphabetSize(0, 0, Constants.LargeMaxDistanceBits));
-    private readonly ushort[] _distBits = ArrayPool<ushort>.Shared.Rent(Constants.DistanceAlphabetSize(0, 0, Constants.LargeMaxDistanceBits));
+    /// <summary>
+    /// The symbol tables of one encoder, about 20 KB. A thread keeps one idle set, since a one-shot call builds a whole
+    /// encoder and on a small payload acquiring them was much of the operation. A reused set holds old data: the
+    /// histograms are cleared per block and every code table is filled before it is read.
+    /// </summary>
+    private sealed class SymbolTables
+    {
+        public readonly uint[] LiteralHistogram = new uint[Constants.NumLiteralSymbols];
+        public readonly uint[] LiteralHistogram4 = new uint[4 * Constants.NumLiteralSymbols];   // four stripes, merged per block
+        public readonly uint[] CommandHistogram = new uint[Constants.NumCommandSymbols];
+        public readonly uint[] DistanceHistogram = new uint[Constants.DistanceAlphabetSize(0, 0, Constants.LargeMaxDistanceBits)];
+        // (depth << 16) | bits
+        public readonly uint[] LiteralCodes = new uint[Constants.NumLiteralSymbols];
+        public readonly uint[] CommandCodes = new uint[Constants.NumCommandSymbols];
+        public readonly uint[] DistanceCodes = new uint[Constants.DistanceAlphabetSize(0, 0, Constants.LargeMaxDistanceBits)];
 
-    public EncoderCore(BrotliCompressionOptions options)
+        [ThreadStatic]
+        private static SymbolTables? t_idle;
+
+        public static SymbolTables Rent()
+        {
+            SymbolTables? tables = t_idle;
+            t_idle = null;
+            return tables ?? new SymbolTables();
+        }
+
+        public static void Return(SymbolTables tables) => t_idle = tables;
+    }
+
+    private SymbolTables? _symbols;
+    private readonly uint[] _litHisto4 = Array.Empty<uint>();
+    private readonly uint[] _cmdHisto = Array.Empty<uint>();
+    private readonly uint[] _distHisto = Array.Empty<uint>();
+
+    // Extra bits per command symbol and per distance symbol, for sizing a metablock from its histograms.
+    private static readonly byte[] CommandExtraBits = BuildCommandExtraBits();
+    private static readonly byte[] DistanceExtraBits = BuildDistanceExtraBits();
+
+    private static byte[] BuildCommandExtraBits()
+    {
+        var bits = new byte[Constants.NumCommandSymbols];
+        for (int i = 0; i < bits.Length; i++) bits[i] = (byte)(CommandLut.Table[i].InsertExtraBits + CommandLut.Table[i].CopyExtraBits);
+        return bits;
+    }
+
+    private static byte[] BuildDistanceExtraBits()
+    {
+        var bits = new byte[Constants.DistanceAlphabetSize(0, 0, Constants.LargeMaxDistanceBits)];
+        for (int i = Constants.NumDistanceShortCodes; i < bits.Length; i++) bits[i] = (byte)(((i - Constants.NumDistanceShortCodes) >> 1) + 1);
+        return bits;
+    }
+
+    /// <param name="options">Read here only; later changes to it have no effect.</param>
+    /// <param name="inputSize">The size of the input when the caller has all of it; the options' own hint wins.</param>
+    public EncoderCore(BrotliCompressionOptions options, long inputSize = 0)
     {
         // Several pooled buffers are acquired below. If any acquisition fails, hand back the ones
         // already taken: the caller never receives the instance, so nothing else can dispose it.
         try
         {
             options.Validate();
-            _options = options;
             _q = QualityParams.For(options.Quality);
             _quality = options.Quality;
             // Only the four cached distances, and only from quality 5. The reference also tries each one give or
@@ -344,21 +378,18 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             // so the extra instruction is a small loss there.
             _prefetchBuckets = _q.UseBuckets && options.Quality >= 5;
             PrepareDistanceCandidates();
-            _sizeHint = options.SizeHint;
+            _sizeHint = options.SizeHint > 0 ? options.SizeHint : inputSize;
             _largeWindow = options.LargeWindow && options.WindowLog > Constants.MaxWindowBits;
             int wbits = options.WindowLog;
-            if (options.SizeHint > 0 && !_largeWindow && !options.Concatenable)
+            if (_sizeHint > 0 && !_largeWindow && !options.Concatenable)
             {
-                // Shrink the window to the smallest that still covers the whole input (not in concatenable mode: all fragments must agree).
-                int needed = Constants.MinWindowBits;
-                while (needed < wbits && (1L << needed) - Constants.WindowGap < options.SizeHint) needed++;
-                wbits = needed;
+                wbits = WindowBitsFor(_sizeHint, wbits);
             }
             _windowBits = wbits;
             _dictLength = options.Dictionary?.Length ?? 0;
             // Quality 0 compresses in one pass, emitting while it parses. A prefix dictionary or a large window
             // falls back to the two-pass greedy parser, which handles both.
-            if (options.Quality == 0 && _dictLength == 0 && !_largeWindow) _onePass = new OnePassState();
+            if (options.Quality == 0 && _dictLength == 0 && !_largeWindow) _onePass = OnePassState.Rent();
             // One pass needs no command buffer, so its blocks are as large as its longest metablock.
             int blockBits = Math.Min(_onePass != null ? 20 : _q.BlockBits, Math.Max(Constants.MinWindowBits, _windowBits));
             _blockSize = 1 << blockBits;
@@ -376,13 +407,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 _sdWords = StaticDictionaryHash.Words;
                 _sdLengths = StaticDictionaryHash.Lengths;
             }
-            // Sized so a compressed block never grows the storage; the pool hands back dirty memory, which the
-            // writer tolerates (every store zeroes the bytes ahead of the write position).
-            _writer = new BitWriter(_pool, _blockSize + (_blockSize >> 2) + 1024);
-
+            // The input buffer starts small and grows with the input, so a short stream of unknown size does not hold
+            // a whole window.
             long windowBytes = Math.Min(1L << _windowBits, 1L << 24);
-            long cap = _dictLength + windowBytes + _blockSize * 2L + 64;
-            _buf = _pool.Rent((int)Math.Min(cap, int.MaxValue - 64));
+            _bufCapacity = Math.Min(_dictLength + windowBytes + _blockSize * 2L + 64, int.MaxValue - 64);
+            _buf = _pool.Rent((int)Math.Min(_bufCapacity, _dictLength + Math.Max(InitialBufferSize, _sizeHint + BufferSlack)));
             if (_dictLength > 0)
             {
                 options.Dictionary!.Span.CopyTo(_buf);
@@ -393,58 +422,22 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             _inputEnd = 0;
             _matchStart = -_dictLength;
 
-            if (_q.UseBuckets)
+            _head = Array.Empty<int>();
+            _buckets = Array.Empty<int>();
+            _bucketNum = Array.Empty<ushort>();
+            _dictHead = Array.Empty<int>();
+            _dictBuckets = Array.Empty<int>();
+            _dictBucketNum = Array.Empty<ushort>();
+            _commands = Array.Empty<Command>();
+            if (_onePass == null)
             {
-                _head = Array.Empty<int>();
-                _hashShift = 32 - _q.BucketBits;
-                _slotBits = _q.SlotBits;
-                _slotMask = (1 << _q.SlotBits) - 1;
-                _buckets = ArrayPool<int>.Shared.Rent(1 << (_q.BucketBits + _q.SlotBits));   // contents never read past _bucketNum
-                _bucketNum = ArrayPool<ushort>.Shared.Rent(1 << _q.BucketBits);
-                Array.Clear(_bucketNum, 0, 1 << _q.BucketBits);
+                _symbols = SymbolTables.Rent();
+                _litHisto4 = _symbols.LiteralHistogram4;
+                _cmdHisto = _symbols.CommandHistogram;
+                _distHisto = _symbols.DistanceHistogram;
             }
-            else
-            {
-                // A table wider than the input is pure setup cost: the fill is the whole of a small
-                // encode. Shrink it to the announced size, and keep the full geometry from the
-                // threshold up so corpus output stays byte-identical.
-                _hashBits = _q.HashBits;
-                // The dictionary's positions go into this table too, so a small payload with a
-                // large prefix dictionary still needs the full geometry. Sizing on the payload
-                // alone cost 17 bytes against 133 on a 200-byte payload quoting a 64 KB dictionary.
-                long hint = _sizeHint > 0 ? _sizeHint + _dictLength : 0;
-                if (hint > 0 && hint < (1L << _q.HashBits))
-                {
-                    int need = BitOperations.Log2((uint)Math.Max(hint, 1)) + 1;
-                    _hashBits = Math.Max(MinQuickHashBits, Math.Min(_q.HashBits, need + 1));
-                }
-                _hashShift = 32 - _hashBits;
-                // Rented (not zeroed) and filled once; a fresh array would be zeroed and then filled.
-                _head = ArrayPool<int>.Shared.Rent(1 << _hashBits);
-                // The one-pass parser reads candidates without a validity test, so its table starts at position
-                // zero, a readable byte, as the reference's does; the other parsers test for int.MinValue.
-                _head.AsSpan(0, 1 << _hashBits).Fill(_onePass != null ? 0 : int.MinValue);
-                _buckets = Array.Empty<int>();
-                _bucketNum = Array.Empty<ushort>();
-            }
-            _commands = _onePass != null ? Array.Empty<Command>() : ArrayPool<Command>.Shared.Rent((_blockSize >> 2) + 16);
             if (_q.Zopfli)
             {
-                // The match tree covers the window, or the announced input when that is smaller (a concatenable
-                // fragment keeps the window of the whole stream but only ever matches inside itself).
-                int treeBits = _windowBits;
-                if (options.SizeHint > 0)
-                {
-                    long positions = options.SizeHint + _dictLength;
-                    int hintBits = Constants.MinWindowBits;
-                    while (hintBits < treeBits && (1L << hintBits) < positions) hintBits++;
-                    treeBits = hintBits;
-                }
-                _zopfli = new ZopfliParser(treeBits, Constants.DistanceAlphabetSize(0, 0, _largeWindow ? Constants.LargeMaxDistanceBits : Constants.MaxDistanceBits),
-                    DistanceParams.Create(0, 0, _largeWindow).MaxDistance, _q.ZopfliLen, _q.ZopfliCandidates, _q.ZopfliPasses, _q.ZopfliLastPassCandidates,
-                    // The direct scan for short matches looks 64 positions back at quality 11 and 16 below, as the
-                    // reference's does; 64 at quality 10 cost 3 percent and 550 bytes on seven files.
-                    options.Quality >= 11 ? 64 : 16);
                 _mb = new MetaBlockSplit();
             }
             else if (options.Quality >= 7)
@@ -455,31 +448,6 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
                 // the default, is at parity with native's time and ahead of it on ratio.
                 _greedyMb = new MetaBlockSplit();
             }
-            // Make the prefix dictionary findable: the most recent dictionary position per hash.
-            _dictHead = Array.Empty<int>();
-            _dictBuckets = Array.Empty<int>();
-            _dictBucketNum = Array.Empty<ushort>();
-            if (_dictLength >= MinMatch)
-            {
-                // Only the tail of the dictionary is reachable: a match there is coded as a backward distance, and
-                // distances above what the alphabet can express have no symbol. A longer dictionary keeps working,
-                // its unreachable head simply never matches, which is what the reference does by keeping only the
-                // last window's worth.
-                long firstIndexable = FirstIndexableDictionaryPosition();
-                // The bucket hasher's tables wait for its key length, which the first metablock decides.
-                if (!_q.UseBuckets)
-                {
-                    _dictHead = new int[1 << _hashBits];
-                    for (int k = 0; k < _dictHead.Length; k++) _dictHead[k] = int.MinValue;
-                    ref byte dictRef = ref MemoryMarshal.GetReference(_buf.AsSpan());
-                    int shift64 = 64 - _hashBits;
-                    for (long p = firstIndexable; p <= -MinMatch; p++)
-                    {
-                        ulong w = WordAt(ref dictRef, Index(p), _dictLength);
-                        _dictHead[_q.Quick ? HashQuick(w, shift64) : HashGreedy(w, shift64)] = (int)p;
-                    }
-                }
-            }
         }
         catch
         {
@@ -487,6 +455,121 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             throw;
         }
     }
+
+    /// <summary>Bytes the buffer keeps free past its data, so a whole word can be read at any position in it.</summary>
+    private const int BufferSlack = 8;
+
+    /// <summary>Enough for a small payload; the buffer doubles from here.</summary>
+    private const int InitialBufferSize = 1 << 16;
+
+    /// <summary>
+    /// The smallest window, at most <paramref name="limit"/>, that covers <paramref name="size"/> bytes. It starts at
+    /// 16 bits, whose header takes one bit where the smaller windows' take seven.
+    /// </summary>
+    internal static int WindowBitsFor(long size, int limit)
+    {
+        int needed = Math.Min(16, limit);
+        while (needed < limit && (1L << needed) - Constants.WindowGap < size) needed++;
+        return needed;
+    }
+
+    /// <summary>
+    /// Acquires the match-finding tables, when the first block is about to be emitted. If that block is also the last,
+    /// the input's exact size is known by now, whether or not it was announced, and the window and the tables are
+    /// sized to it: filling a full table would be nearly all of a small encode.
+    /// </summary>
+    private void Prepare(bool isLast)
+    {
+        int blockLength = (int)(_inputEnd - _streamPos);
+        if (isLast)
+        {
+            // An announced size has set the window already, and an announcement larger than the input keeps it larger.
+            if (_sizeHint <= 0 && _inputEnd > 0 && !_largeWindow && !_concatenable)
+            {
+                _windowBits = WindowBitsFor(_inputEnd, _windowBits);
+                _maxBackward = (int)((1L << _windowBits) - Constants.WindowGap);
+            }
+            _sizeHint = _inputEnd;
+        }
+        long size = _sizeHint;
+        // The pool hands back dirty memory, which the writer tolerates: every store zeroes the bytes ahead of it.
+        _writer = new BitWriter(_pool, OutputBound(blockLength));
+        if (isLast && blockLength == 0) return;
+        if (_q.UseBuckets)
+        {
+            _hashShift = 32 - _q.BucketBits;
+            _slotBits = _q.SlotBits;
+            _slotMask = (1 << _q.SlotBits) - 1;
+            _buckets = ArrayPool<int>.Shared.Rent(1 << (_q.BucketBits + _q.SlotBits));   // contents never read past _bucketNum
+            _bucketNum = ArrayPool<ushort>.Shared.Rent(1 << _q.BucketBits);
+            Array.Clear(_bucketNum, 0, 1 << _q.BucketBits);
+        }
+        else
+        {
+            // A table wider than the input is pure setup cost: the fill is the whole of a small
+            // encode. Shrink it to the announced size, and keep the full geometry from the
+            // threshold up so corpus output stays byte-identical.
+            _hashBits = _q.HashBits;
+            // The dictionary's positions go into this table too, so a small payload with a
+            // large prefix dictionary still needs the full geometry. Sizing on the payload
+            // alone cost 17 bytes against 133 on a 200-byte payload quoting a 64 KB dictionary.
+            long hint = size > 0 ? size + _dictLength : 0;
+            if (hint > 0 && hint < (1L << _q.HashBits))
+            {
+                int need = BitOperations.Log2((uint)Math.Max(hint, 1)) + 1;
+                _hashBits = Math.Max(MinQuickHashBits, Math.Min(_q.HashBits, need + 1));
+            }
+            _hashShift = 32 - _hashBits;
+            // Rented (not zeroed) and filled once; a fresh array would be zeroed and then filled.
+            _head = ArrayPool<int>.Shared.Rent(1 << _hashBits);
+            // The one-pass parser reads candidates without a validity test, so its table starts at position
+            // zero, a readable byte, as the reference's does; the other parsers test for int.MinValue.
+            _head.AsSpan(0, 1 << _hashBits).Fill(_onePass != null ? 0 : int.MinValue);
+        }
+        if (_q.Zopfli)
+        {
+            // The match tree covers the window, or the announced input when that is smaller (a concatenable
+            // fragment keeps the window of the whole stream but only ever matches inside itself).
+            int treeBits = _windowBits;
+            if (size > 0)
+            {
+                long positions = size + _dictLength;
+                int hintBits = Constants.MinWindowBits;
+                while (hintBits < treeBits && (1L << hintBits) < positions) hintBits++;
+                treeBits = hintBits;
+            }
+            _zopfli = new ZopfliParser(treeBits, Constants.DistanceAlphabetSize(0, 0, _largeWindow ? Constants.LargeMaxDistanceBits : Constants.MaxDistanceBits),
+                DistanceParams.Create(0, 0, _largeWindow).MaxDistance, _q.ZopfliLen, _q.ZopfliCandidates, _q.ZopfliPasses, _q.ZopfliLastPassCandidates,
+                // The direct scan for short matches looks 64 positions back at quality 11 and 16 below, as the
+                // reference's does; 64 at quality 10 cost 3 percent and 550 bytes on seven files.
+                _quality >= 11 ? 64 : 16);
+        }
+        // Make the prefix dictionary findable: the most recent dictionary position per hash.
+        if (_dictLength >= MinMatch)
+        {
+            // Only the tail of the dictionary is reachable: a match there is coded as a backward distance, and
+            // distances above what the alphabet can express have no symbol. A longer dictionary keeps working,
+            // its unreachable head simply never matches, which is what the reference does by keeping only the
+            // last window's worth.
+            long firstIndexable = FirstIndexableDictionaryPosition();
+            // The bucket hasher's tables wait for its key length, which the first metablock decides.
+            if (!_q.UseBuckets)
+            {
+                _dictHead = new int[1 << _hashBits];
+                for (int k = 0; k < _dictHead.Length; k++) _dictHead[k] = int.MinValue;
+                ref byte dictRef = ref MemoryMarshal.GetReference(_buf.AsSpan());
+                int shift64 = 64 - _hashBits;
+                for (long p = firstIndexable; p <= -MinMatch; p++)
+                {
+                    ulong w = WordAt(ref dictRef, Index(p), _dictLength);
+                    _dictHead[_q.Quick ? HashQuick(w, shift64) : HashGreedy(w, shift64)] = (int)p;
+                }
+            }
+        }
+    }
+
+    /// <summary>Enough for a compressed block, so that its storage does not grow while it is written.</summary>
+    private static int OutputBound(int blockLength) => blockLength + (blockLength >> 2) + 1024;
 
     private long FirstIndexableDictionaryPosition() => -Math.Min(_dictLength, Math.Max(0, _maxCodableDistance - _maxBackward));
 
@@ -587,7 +670,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         // This also runs from the constructor when an allocation fails part way, so every field here has to be
         // treated as possibly unset.
         _zopfli?.ReleaseBuffers();
-        _onePass?.Dispose();
+        if (_onePass != null)
+        {
+            OnePassState.Return(_onePass);
+            _onePass = null;
+        }
         if (_buf is { Length: not 0 })
         {
             (_pool ?? ArrayPool<byte>.Shared).Return(_buf);
@@ -598,23 +685,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             ArrayPool<Command>.Shared.Return(_commands);
             _commands = Array.Empty<Command>();
         }
-        if (!_symbolTablesReturned)
+        if (_symbols != null)
         {
             // Hand the symbol tables back exactly once; Dispose can be called more than once.
-            _symbolTablesReturned = true;
-            ArrayPool<uint>.Shared.Return(_litHisto);
-            ArrayPool<uint>.Shared.Return(_litHisto4);
-            ArrayPool<uint>.Shared.Return(_cmdHisto);
-            ArrayPool<uint>.Shared.Return(_distHisto);
-            ArrayPool<uint>.Shared.Return(_litCode);
-            ArrayPool<uint>.Shared.Return(_cmdCode);
-            ArrayPool<uint>.Shared.Return(_distCode);
-            ArrayPool<byte>.Shared.Return(_litDepth);
-            ArrayPool<ushort>.Shared.Return(_litBits);
-            ArrayPool<byte>.Shared.Return(_cmdDepth);
-            ArrayPool<ushort>.Shared.Return(_cmdBits);
-            ArrayPool<byte>.Shared.Return(_distDepth);
-            ArrayPool<ushort>.Shared.Return(_distBits);
+            SymbolTables.Return(_symbols);
+            _symbols = null;
         }
         if (_tags is { Length: not 0 })
         {
@@ -722,7 +797,7 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
 
     private void Append(ReadOnlySpan<byte> data)
     {
-        if (_bufLen + data.Length > _buf.Length)
+        if (_bufLen + data.Length + BufferSlack > _buf.Length)
         {
             Slide(data.Length);
         }
@@ -734,6 +809,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     /// <summary>Drops bytes older than the window from the front of the buffer (the dictionary prefix goes with them).</summary>
     private void Slide(int incoming)
     {
+        if (_buf.Length < _bufCapacity)
+        {
+            GrowBuffer(_bufLen + incoming);
+            return;
+        }
         long keepFrom = Math.Max(_bufBase, _streamPos - _maxBackward);
         int drop = (int)(keepFrom - _bufBase);
         if (drop <= 0)
@@ -797,12 +877,12 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             _matchStart -= shift;
             _bufBase = 0;
         }
-        if (_bufLen + incoming > _buf.Length) GrowBuffer(_bufLen + incoming);
+        if (_bufLen + incoming + BufferSlack > _buf.Length) GrowBuffer(_bufLen + incoming);
     }
 
     private void GrowBuffer(int needed)
     {
-        byte[] nb = _pool.Rent(Math.Max(needed + 64, _buf.Length * 2));
+        byte[] nb = _pool.Rent((int)Math.Max(needed + 64L, _buf.Length < _bufCapacity ? Math.Min(_buf.Length * 2L, _bufCapacity) : Math.Min(_buf.Length * 2L, int.MaxValue - 64)));
         Buffer.BlockCopy(_buf, 0, nb, 0, _bufLen);
         _pool.Return(_buf);
         _buf = nb;
@@ -824,18 +904,10 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
 
     /// <summary>
     /// Hash of the key at <paramref name="i"/>, 32 bits: its top bits pick the bucket and the eight below them are the
-    /// slot's tag. Four bytes, or five as in the reference's H6 (read as four and one, so nothing past the key is touched).
+    /// slot's tag. Four bytes, or five as in the reference's H6.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private uint BucketKey<THash>(int i) where THash : struct, IBucketHash
-    {
-        if (default(THash).FiveBytes)
-        {
-            ulong w = Read32(_buf, i) | ((ulong)Unsafe.Add(ref MemoryMarshal.GetReference(_buf.AsSpan()), i + 4) << 32);
-            return (uint)(((w << 24) * GreedyHashMul) >> 32);
-        }
-        return Hash4(_buf, i);
-    }
+    private uint BucketKey<THash>(int i) where THash : struct, IBucketHash => KeyAt<THash>(ref MemoryMarshal.GetReference(_buf.AsSpan()), i);
 
     /// <summary>Hash of the low <see cref="GreedyHashBytes"/> bytes of <paramref name="w"/> into 64 - <paramref name="shift64"/> bits.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -895,13 +967,10 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static uint KeyAt<THash>(ref byte buf, int i) where THash : struct, IBucketHash
     {
+        // Eight bytes are readable at any key (BufferSlack); those past it are shifted out.
+        if (default(THash).FiveBytes) return (uint)(((Read64(ref buf, i) << 24) * GreedyHashMul) >> 32);
         uint w = Unsafe.ReadUnaligned<uint>(ref Unsafe.Add(ref buf, (nuint)(uint)i));
         if (!BitConverter.IsLittleEndian) w = BinaryPrimitives.ReverseEndianness(w);
-        if (default(THash).FiveBytes)
-        {
-            ulong w5 = w | ((ulong)Unsafe.Add(ref buf, (nuint)(uint)(i + 4)) << 32);
-            return (uint)(((w5 << 24) * GreedyHashMul) >> 32);
-        }
         return w * 0x1E35A7BDu;
     }
 
@@ -2018,7 +2087,19 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
     private void EmitBlock(bool isLast, bool flush)
     {
         int length = (int)(_inputEnd - _streamPos);
+        if (!_prepared)
+        {
+            Prepare(isLast);
+            _prepared = true;
+        }
         _writer.Reset(_pendingByte, _pendingBits);
+        // Sized to the block, which a flush can make far smaller than the largest.
+        _writer.Reserve(OutputBound(length));
+        if (_onePass == null && _commands.Length < (length >> 2) + 16)
+        {
+            if (_commands.Length != 0) ArrayPool<Command>.Shared.Return(_commands);
+            _commands = ArrayPool<Command>.Shared.Rent((length >> 2) + 16);
+        }
         if (!_headerWritten)
         {
             WriteStreamHeader();
@@ -2099,11 +2180,11 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
             if (_q.Sweep == 2) FindCommandsQuick<Sweep2>(end);
             else FindCommandsQuick<Sweep4>(end);
         }
-        else if (_quality == 2) FindCommandsGreedy<GreedyProbeLast>(end);
         else
         {
-            if (!_tableWidthChosen) ChooseTableWidth(start, length);
-            FindCommandsGreedy<GreedyPlain>(end);
+            if (!_tableWidthChosen && _quality != 2) ChooseTableWidth(start, length);
+            if (_quality == 2) FindCommandsGreedy<GreedyProbeLast>(end);
+            else FindCommandsGreedy<GreedyPlain>(end);
         }
         if (_mb != null)
         {
@@ -2159,45 +2240,39 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         _streamPos = end;
     }
 
+    private static void MergeStripes(uint[] stripes, uint[] merged)
+    {
+        ref uint s = ref MemoryMarshal.GetReference(stripes.AsSpan(0, 4 * Constants.NumLiteralSymbols));
+        ref uint m = ref MemoryMarshal.GetReference(merged.AsSpan(0, Constants.NumLiteralSymbols));
+        int k = 0;
+#if !NETSTANDARD2_0
+        for (; k < Constants.NumLiteralSymbols; k += Vector256<uint>.Count)
+        {
+            nuint i = (nuint)(uint)k;
+            (Vector256.LoadUnsafe(ref s, i) + Vector256.LoadUnsafe(ref s, i + 256) + Vector256.LoadUnsafe(ref s, i + 512) + Vector256.LoadUnsafe(ref s, i + 768)).StoreUnsafe(ref m, i);
+        }
+#endif
+        for (; k < Constants.NumLiteralSymbols; k++) Unsafe.Add(ref m, k) = Unsafe.Add(ref s, k) + Unsafe.Add(ref s, 256 + k) + Unsafe.Add(ref s, 512 + k) + Unsafe.Add(ref s, 768 + k);
+    }
+
     /// <summary>Stores [start, end) as one metablock with one block type and one prefix code per alphabet, from the histograms counted during the parse.</summary>
     private void StoreTrivialMetablock(long start, long end, int length, bool isLast, int saved0, int saved1, int saved2, int saved3, int savedPushed, long startBit)
     {
-        for (int k = 0; k < Constants.NumLiteralSymbols; k++)
-        {
-            _litHisto[k] = _litHisto4[k] + _litHisto4[256 + k] + _litHisto4[512 + k] + _litHisto4[768 + k];
-        }
+        uint[] litHisto = _symbols!.LiteralHistogram;
+        MergeStripes(_litHisto4, litHisto);
         int pos;
         int distAlphabet = Constants.DistanceAlphabetSize(0, 0, _largeWindow ? Constants.LargeMaxDistanceBits : Constants.MaxDistanceBits);
 
         StoreCompressedMetaBlockHeader(isLast, length);
         _writer.WriteBits(13, 0); // 1 block type each, NPOSTFIX 0, NDIRECT 0, context mode 0, 1 tree each
-        HuffmanEncoder.BuildAndStoreHuffmanTree(_litHisto, Constants.NumLiteralSymbols, Constants.NumLiteralSymbols, _litDepth, _litBits, _writer);
-        HuffmanEncoder.BuildAndStoreHuffmanTree(_cmdHisto, Constants.NumCommandSymbols, Constants.NumCommandSymbols, _cmdDepth, _cmdBits, _writer);
-        HuffmanEncoder.BuildAndStoreHuffmanTree(_distHisto, distAlphabet, distAlphabet, _distDepth, _distBits, _writer);
-        for (int k = 0; k < Constants.NumLiteralSymbols; k++) _litCode[k] = ((uint)_litDepth[k] << 16) | _litBits[k];
-        for (int k = 0; k < Constants.NumCommandSymbols; k++) _cmdCode[k] = ((uint)_cmdDepth[k] << 16) | _cmdBits[k];
-        for (int k = 0; k < distAlphabet; k++) _distCode[k] = ((uint)_distDepth[k] << 16) | _distBits[k];
+        // Extra bits are a function of the prefix code, so the histograms give the exact size of the body.
+        long bodyBits = HuffmanEncoder.BuildAndStoreHuffmanTree(litHisto, Constants.NumLiteralSymbols, _symbols.LiteralCodes, _writer);
+        bodyBits += HuffmanEncoder.BuildAndStoreHuffmanTree(_cmdHisto, Constants.NumCommandSymbols, _symbols.CommandCodes, _writer, CommandExtraBits);
+        bodyBits += HuffmanEncoder.BuildAndStoreHuffmanTree(_distHisto.AsSpan(0, distAlphabet), distAlphabet, _symbols.DistanceCodes, _writer, DistanceExtraBits);
 
-        // Exact size of the body from the histograms: if the raw block wins, skip writing the body at all
-        // (the same rule as the check after emission, so the output is unchanged).
+        // If the raw block wins, skip writing the body at all (the same rule as the check after emission, so the
+        // output is unchanged).
         {
-            // Extra bits are a function of the prefix code, so they come from the histograms as well.
-            long bodyBits = 0;
-            for (int k = 0; k < Constants.NumLiteralSymbols; k++) bodyBits += (long)_litHisto[k] * _litDepth[k];
-            for (int k = 0; k < Constants.NumCommandSymbols; k++)
-            {
-                uint n = _cmdHisto[k];
-                if (n != 0)
-                {
-                    ref readonly CommandLut.Entry lut = ref CommandLut.Table[k];
-                    bodyBits += (long)n * (_cmdDepth[k] + lut.InsertExtraBits + lut.CopyExtraBits);
-                }
-            }
-            for (int k = 0; k < distAlphabet; k++)
-            {
-                uint n = _distHisto[k];
-                if (n != 0) bodyBits += (long)n * (_distDepth[k] + (k < Constants.NumDistanceShortCodes ? 0 : ((k - Constants.NumDistanceShortCodes) >> 1) + 1));
-            }
             long totalBits = _writer.BitPosition - startBit + bodyBits;
             if (isLast) totalBits = (totalBits + 7) & ~7L;
             if ((totalBits + 7) / 8 > length + 4 && length <= Constants.MaxMetablockSize)
@@ -2219,9 +2294,9 @@ internal sealed partial class EncoderCore : IDisposable, IZopfliSink
         {
             ref byte storage = ref MemoryMarshal.GetReference(_writer.Storage.AsSpan());
             ref byte bufRef = ref MemoryMarshal.GetReference(_buf.AsSpan());
-            ref uint litCode = ref MemoryMarshal.GetReference(_litCode.AsSpan());
-            ref uint cmdCodes = ref MemoryMarshal.GetReference(_cmdCode.AsSpan());
-            ref uint distCodes = ref MemoryMarshal.GetReference(_distCode.AsSpan());
+            ref uint litCode = ref MemoryMarshal.GetReference(_symbols.LiteralCodes.AsSpan());
+            ref uint cmdCodes = ref MemoryMarshal.GetReference(_symbols.CommandCodes.AsSpan());
+            ref uint distCodes = ref MemoryMarshal.GetReference(_symbols.DistanceCodes.AsSpan());
             ref Command commands = ref MemoryMarshal.GetReference(_commands.AsSpan());
             // Bits gather in a register and are stored eight bytes at a time, advancing by whole bytes: no write
             // reads back the byte the previous one stored, so the writes do not form a dependency chain through

@@ -1,28 +1,35 @@
 using System;
-using BrotliManagedFast.Internal;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+#if !NETSTANDARD2_0
+using System.Numerics;
+using System.Runtime.Intrinsics;
+#endif
 
 namespace BrotliManagedFast.Internal;
 
-/// <summary>Length-limited Huffman code construction and serialisation of prefix codes into the bit stream.</summary>
+/// <summary>
+/// Length-limited Huffman code construction and serialisation of prefix codes into the bit stream. Everything after
+/// the histogram works on the list of symbols in use, since a small block uses few of the 704 command symbols.
+/// </summary>
 internal static class HuffmanEncoder
 {
-    internal struct TreeNode
-    {
-        public uint TotalCount;
-        public short IndexLeft;
-        public short IndexRightOrValue;
-    }
+    private const int MaxDepth = 15;
 
-    /// <summary>Per-encoder scratch buffers so building a code allocates nothing.</summary>
-    internal sealed class Scratch
+    /// <summary>Per-thread scratch buffers so building a code allocates nothing.</summary>
+    private sealed class Scratch
     {
         public const int MaxAlphabet = 1200;
-        public readonly TreeNode[] Tree = new TreeNode[2 * MaxAlphabet + 1];
-        public readonly byte[] RleTree = new byte[MaxAlphabet];
-        public readonly byte[] RleExtra = new byte[MaxAlphabet];
-        public readonly byte[] CodeLengthBitdepth = new byte[Constants.CodeLengthCodes];
-        public readonly ushort[] CodeLengthSymbols = new ushort[Constants.CodeLengthCodes];
+        public readonly uint[] Counts = new uint[2 * MaxAlphabet + 1];
+        public readonly ushort[] Parents = new ushort[2 * MaxAlphabet + 1];
+        public readonly byte[] NodeDepths = new byte[2 * MaxAlphabet + 1];
         public readonly ulong[] SortKeys = new ulong[MaxAlphabet];
+        public readonly ushort[] Used = new ushort[MaxAlphabet];
+        public readonly byte[] Depths = new byte[MaxAlphabet];
+        public readonly ushort[] Lengths = new ushort[MaxAlphabet];
+        public readonly byte[] LengthDepths = new byte[Constants.CodeLengthCodes];
+        public readonly uint[] LengthCodes = new uint[Constants.CodeLengthCodes];
+        public readonly ushort[] LengthUsed = new ushort[Constants.CodeLengthCodes];
     }
 
     [ThreadStatic]
@@ -30,43 +37,112 @@ internal static class HuffmanEncoder
 
     private static Scratch GetScratch() => t_scratch ??= new Scratch();
 
-    private static bool SetDepth(int p0, TreeNode[] pool, byte[] depth, int maxDepth)
+    /// <summary>Lists the symbols with a nonzero count, ascending; returns their number.</summary>
+    public static int CollectUsed(ReadOnlySpan<uint> histogram, Span<ushort> used)
     {
-        Span<int> stack = stackalloc int[16];
-        int level = 0;
-        int p = p0;
-        stack[0] = -1;
-        while (true)
+        if (histogram.Length > used.Length) throw new ArgumentOutOfRangeException(nameof(histogram));
+        ref uint h = ref MemoryMarshal.GetReference(histogram);
+        ref ushort u = ref MemoryMarshal.GetReference(used);
+        int n = 0;
+        int i = 0;
+#if !NETSTANDARD2_0
+        if (Vector256.IsHardwareAccelerated)
         {
-            if (pool[p].IndexLeft >= 0)
+            for (; i + 8 <= histogram.Length; i += 8)
             {
-                level++;
-                if (level > maxDepth) return false;
-                stack[level] = pool[p].IndexRightOrValue;
-                p = pool[p].IndexLeft;
-                continue;
+                uint mask = ~Vector256.Equals(Vector256.LoadUnsafe(ref h, (nuint)(uint)i), Vector256<uint>.Zero).ExtractMostSignificantBits() & 0xFF;
+                for (; mask != 0; mask &= mask - 1) Unsafe.Add(ref u, (nuint)(uint)n++) = (ushort)(i + BitOperations.TrailingZeroCount(mask));
             }
-            depth[pool[p].IndexRightOrValue] = (byte)level;
-            while (level >= 0 && stack[level] == -1) level--;
-            if (level < 0) return true;
-            p = stack[level];
-            stack[level] = -1;
         }
+#endif
+        for (; i < histogram.Length; i++)
+        {
+            if (Unsafe.Add(ref h, (nuint)(uint)i) != 0) Unsafe.Add(ref u, (nuint)(uint)n++) = (ushort)i;
+        }
+        return n;
+    }
+
+    /// <summary>Lists the symbols with a nonzero depth, ascending; returns their number.</summary>
+    private static int CollectUsed(ReadOnlySpan<byte> depths, ushort[] used)
+    {
+        int n = 0;
+        int i = 0;
+        for (; i + 8 <= depths.Length; i += 8)
+        {
+            if (MemoryMarshal.Read<ulong>(depths.Slice(i)) == 0) continue;
+            for (int k = i; k < i + 8; k++) if (depths[k] != 0) used[n++] = (ushort)k;
+        }
+        for (; i < depths.Length; i++) if (depths[i] != 0) used[n++] = (ushort)i;
+        return n;
     }
 
     /// <summary>
-    /// Sorts the n leaves by count, then by descending symbol, the reference's order. Symbols are distinct, so the
-    /// order has no ties and any sort gives the reference's result: here one of packed keys, the count above the
-    /// complemented symbol.
+    /// Code lengths of at most <paramref name="treeLimit"/> bits for the <paramref name="n"/> listed symbols, written
+    /// to <paramref name="depth"/> at each symbol's index. A lone symbol gets length 1.
     /// </summary>
-    private static void SortNodes(TreeNode[] items, int n, ulong[] keys)
+    private static void BuildDepths(Scratch scratch, ReadOnlySpan<uint> histogram, ushort[] used, int n, int treeLimit, byte[] depth)
     {
-        for (int i = 0; i < n; i++) keys[i] = ((ulong)items[i].TotalCount << 16) | (ushort)~items[i].IndexRightOrValue;
-        Array.Sort(keys, 0, n);
-        for (int i = 0; i < n; i++)
+        if (n == 1) depth[used[0]] = 1;
+        if (n <= 1) return;
+        ulong[] keys = scratch.SortKeys;
+        uint[] counts = scratch.Counts;
+        ushort[] parents = scratch.Parents;
+        byte[] nodeDepths = scratch.NodeDepths;
+        for (uint countLimit = 1; ; countLimit *= 2)
+        {
+            // Leaves by count, then by descending symbol, the reference's order: packed keys, the count above the
+            // complemented symbol. Symbols are distinct, so there are no ties and any sort gives the same result.
+            for (int i = 0; i < n; i++)
+            {
+                int symbol = used[i];
+                keys[i] = ((ulong)Math.Max(histogram[symbol], countLimit) << 16) | (ushort)~symbol;
+            }
+            SortKeys(keys, n);
+            // Two queues, both in ascending order: the leaves at [0, n) and the inner nodes from n + 1, each followed
+            // by a sentinel no count reaches.
+            for (int i = 0; i < n; i++) counts[i] = (uint)(keys[i] >> 16);
+            counts[n] = uint.MaxValue;
+            counts[n + 1] = uint.MaxValue;
+            int leaf = 0;
+            int inner = n + 1;
+            int root = 2 * n - 1;
+            for (int node = n + 1; node <= root; node++)
+            {
+                int left = counts[leaf] <= counts[inner] ? leaf++ : inner++;
+                int right = counts[leaf] <= counts[inner] ? leaf++ : inner++;
+                counts[node] = counts[left] + counts[right];
+                counts[node + 1] = uint.MaxValue;
+                parents[left] = (ushort)node;
+                parents[right] = (ushort)node;
+            }
+            // A parent always has the higher index, so one pass from the root down settles every depth. A tree of
+            // more than 255 levels would need more input than a count can hold.
+            nodeDepths[root] = 0;
+            for (int node = root - 1; node > n; node--) nodeDepths[node] = (byte)(nodeDepths[parents[node]] + 1);
+            int deepest = 0;
+            for (int i = 0; i < n; i++)
+            {
+                int d = nodeDepths[parents[i]] + 1;
+                deepest = Math.Max(deepest, d);
+                depth[(ushort)~(uint)keys[i]] = (byte)d;
+            }
+            if (deepest <= treeLimit) return;
+        }
+    }
+
+    private static void SortKeys(ulong[] keys, int n)
+    {
+        if (n > 32)
+        {
+            Array.Sort(keys, 0, n);
+            return;
+        }
+        for (int i = 1; i < n; i++)
         {
             ulong k = keys[i];
-            items[i] = new TreeNode { TotalCount = (uint)(k >> 16), IndexLeft = -1, IndexRightOrValue = (short)(ushort)~(ushort)k };
+            int j = i - 1;
+            for (; (uint)j < (uint)keys.Length && keys[j] > k; j--) keys[j + 1] = keys[j];
+            keys[j + 1] = k;
         }
     }
 
@@ -74,358 +150,287 @@ internal static class HuffmanEncoder
     /// Builds code lengths (depths) limited to <paramref name="treeLimit"/> bits from <paramref name="histogram"/>.
     /// Symbols with zero count get depth 0. A single used symbol gets depth 1 (caller handles the single-symbol case).
     /// </summary>
-    public static void CreateHuffmanTree(ReadOnlySpan<uint> histogram, int length, int treeLimit, byte[] depth)
+    public static void CreateHuffmanTree(ReadOnlySpan<uint> histogram, int treeLimit, byte[] depth)
     {
-        Array.Clear(depth, 0, length);
+        Array.Clear(depth, 0, histogram.Length);
         Scratch scratch = GetScratch();
-        TreeNode[] tree = length <= Scratch.MaxAlphabet ? scratch.Tree : new TreeNode[2 * length + 1];
-        var sentinel = new TreeNode { TotalCount = uint.MaxValue, IndexLeft = -1, IndexRightOrValue = -1 };
-        for (uint countLimit = 1; ; countLimit *= 2)
+        BuildDepths(scratch, histogram, scratch.Used, CollectUsed(histogram, scratch.Used), treeLimit, depth);
+    }
+
+    private static ReadOnlySpan<byte> ReversedNibbles => new byte[] { 0x0, 0x8, 0x4, 0xC, 0x2, 0xA, 0x6, 0xE, 0x1, 0x9, 0x5, 0xD, 0x3, 0xB, 0x7, 0xF };
+
+    private static readonly byte[] ReversedBytes = BuildReversedBytes();
+
+    private static byte[] BuildReversedBytes()
+    {
+        var table = new byte[256];
+        for (int i = 0; i < 256; i++) table[i] = (byte)((ReversedNibbles[i & 15] << 4) | ReversedNibbles[i >> 4]);
+        return table;
+    }
+
+    /// <summary>
+    /// Assigns canonical codes, bit-reversed for LSB-first writing, to the listed symbols:
+    /// (depth &lt;&lt; 16) | bits at each symbol's index.
+    /// </summary>
+    private static void AssignCodes(byte[] depth, int offset, ReadOnlySpan<ushort> used, Span<uint> codes)
+    {
+        Span<int> nextCode = stackalloc int[MaxDepth + 2];
+        nextCode.Clear();
+        foreach (ushort symbol in used) nextCode[depth[offset + symbol] + 1]++;
+        int code = 0;
+        // Turns the count of length d, held at d + 1, into the first code of length d + 1.
+        for (int d = 1; d <= MaxDepth; d++)
         {
-            int n = 0;
-            for (int i = length; i != 0;)
+            int next = (code + nextCode[d + 1]) << 1;
+            nextCode[d] = code;
+            code = next;
+        }
+        byte[] reversed = ReversedBytes;
+        foreach (ushort symbol in used)
+        {
+            int d = depth[offset + symbol];
+            uint c = (uint)nextCode[d]++;
+            uint r = ((uint)reversed[(byte)c] << 8) | reversed[(byte)(c >> 8)];
+            codes[symbol] = ((uint)d << 16) | (r >> (16 - d));
+        }
+    }
+
+    /// <summary>Canonical codes, (depth &lt;&lt; 16) | bits, for the <paramref name="length"/> depths from <paramref name="offset"/>; unused symbols get zero.</summary>
+    public static void ConvertDepthsToCodes(byte[] depth, int offset, int length, Span<uint> codes)
+    {
+        ushort[] used = GetScratch().Used;
+        codes.Slice(0, length).Clear();
+        AssignCodes(depth, offset, used.AsSpan(0, CollectUsed(depth.AsSpan(offset, length), used)), codes);
+    }
+
+    // ---------------------------------------------------------------- code-length run lengths
+
+    /// <summary>
+    /// Appends a repeat of <paramref name="repetitions"/> (at least 3) as code <paramref name="symbol"/> with
+    /// <paramref name="extraBits"/> extra bits each, most significant first; extra bits sit above the low byte.
+    /// </summary>
+    private static int AddRepeat(ushort[] lengths, int size, int symbol, int extraBits, int repetitions)
+    {
+        int start = size;
+        repetitions -= 3;
+        for (;;)
+        {
+            lengths[size++] = (ushort)(symbol | ((repetitions & ((1 << extraBits) - 1)) << 8));
+            repetitions >>= extraBits;
+            if (repetitions == 0) break;
+            --repetitions;
+        }
+        Array.Reverse(lengths, start, size - start);
+        return size;
+    }
+
+    /// <summary>
+    /// The code lengths up to the last symbol in use as a sequence of code-length symbols, each with its extra bits
+    /// above the low byte (the reference's BrotliWriteHuffmanTree); returns the length of the sequence.
+    /// </summary>
+    private static int WriteCodeLengths(ReadOnlySpan<byte> depth, ReadOnlySpan<ushort> used, bool allowRuns, ushort[] lengths)
+    {
+        bool runsOfZero = false, runsOfOthers = false;
+        if (allowRuns)
+        {
+            // Runs are worth coding only when they are long on average.
+            int zeros = 0, zeroRuns = 1, others = 0, otherRuns = 1;
+            for (int i = 0, next = 0; i < used.Length;)
             {
-                --i;
-                if (histogram[i] != 0)
+                int symbol = used[i];
+                if (symbol - next >= 3) { zeros += symbol - next; ++zeroRuns; }
+                int run = RunLength(depth, used, i);
+                if (run >= 4) { others += run; ++otherRuns; }
+                i += run;
+                next = symbol + run;
+            }
+            runsOfZero = zeros > zeroRuns * 2;
+            runsOfOthers = others > otherRuns * 2;
+        }
+        int size = 0;
+        int previous = Constants.InitialRepeatedCodeLength;
+        for (int i = 0, next = 0; i < used.Length;)
+        {
+            int symbol = used[i];
+            int gap = symbol - next;
+            if (gap != 0)
+            {
+                if (gap >= 3 && runsOfZero)
                 {
-                    uint count = Math.Max(histogram[i], countLimit);
-                    tree[n++] = new TreeNode { TotalCount = count, IndexLeft = -1, IndexRightOrValue = (short)i };
+                    if (gap == 11)
+                    {
+                        lengths[size++] = 0;
+                        --gap;
+                    }
+                    size = AddRepeat(lengths, size, Constants.RepeatZeroCodeLength, 3, gap);
+                }
+                else
+                {
+                    lengths.AsSpan(size, gap).Clear();
+                    size += gap;
                 }
             }
-            if (n == 0) return;
-            if (n == 1)
+            byte value = depth[symbol];
+            int run = runsOfOthers ? RunLength(depth, used, i) : 1;
+            i += run;
+            next = symbol + run;
+            if (previous != value)
             {
-                depth[tree[0].IndexRightOrValue] = 1;
-                return;
+                previous = value;
+                lengths[size++] = value;
+                --run;
             }
-            SortNodes(tree, n, scratch.SortKeys);
-            tree[n] = sentinel;
-            tree[n + 1] = sentinel;
-            int ii = 0;
-            int jj = n + 1;
-            for (int k = n - 1; k != 0; --k)
+            if (run == 7)
             {
-                int left, right;
-                if (tree[ii].TotalCount <= tree[jj].TotalCount) { left = ii; ++ii; } else { left = jj; ++jj; }
-                if (tree[ii].TotalCount <= tree[jj].TotalCount) { right = ii; ++ii; } else { right = jj; ++jj; }
-                int jEnd = 2 * n - k;
-                tree[jEnd].TotalCount = tree[left].TotalCount + tree[right].TotalCount;
-                tree[jEnd].IndexLeft = (short)left;
-                tree[jEnd].IndexRightOrValue = (short)right;
-                tree[jEnd + 1] = sentinel;
+                lengths[size++] = value;
+                --run;
             }
-            if (SetDepth(2 * n - 1, tree, depth, treeLimit)) return;
-        }
-    }
-
-    private static ReadOnlySpan<byte> ReverseNibble => new byte[] { 0x00, 0x08, 0x04, 0x0C, 0x02, 0x0A, 0x06, 0x0E, 0x01, 0x09, 0x05, 0x0D, 0x03, 0x0B, 0x07, 0x0F };
-
-    private static ushort ReverseBits(int numBits, ushort bits)
-    {
-        ReadOnlySpan<byte> lut = ReverseNibble;
-        int retval = lut[bits & 0x0F];
-        for (int i = 4; i < numBits; i += 4)
-        {
-            retval <<= 4;
-            bits = (ushort)(bits >> 4);
-            retval |= lut[bits & 0x0F];
-        }
-        retval >>= (0 - numBits) & 0x03;
-        return (ushort)retval;
-    }
-
-    /// <summary>Assigns canonical codes (bit-reversed for LSB-first writing) from depths.</summary>
-    public static void ConvertBitDepthsToSymbols(ReadOnlySpan<byte> depth, int len, ushort[] bits)
-    {
-        Span<int> blCount = stackalloc int[16];
-        Span<int> nextCode = stackalloc int[16];
-        for (int i = 0; i < len; ++i) ++blCount[depth[i]];
-        blCount[0] = 0;
-        nextCode[0] = 0;
-        int code = 0;
-        for (int i = 1; i < 16; ++i)
-        {
-            code = (code + blCount[i - 1]) << 1;
-            nextCode[i] = code;
-        }
-        for (int i = 0; i < len; ++i)
-        {
-            if (depth[i] != 0) bits[i] = ReverseBits(depth[i], (ushort)nextCode[depth[i]]++);
-        }
-    }
-
-    // ---------------------------------------------------------------- code-length RLE (BrotliWriteHuffmanTree)
-
-    private static void Reverse(byte[] v, int start, int end)
-    {
-        --end;
-        while (start < end)
-        {
-            (v[start], v[end]) = (v[end], v[start]);
-            ++start;
-            --end;
-        }
-    }
-
-    private static void WriteHuffmanTreeRepetitions(byte previousValue, byte value, int repetitions, ref int treeSize, byte[] tree, byte[] extraBitsData)
-    {
-        if (previousValue != value)
-        {
-            tree[treeSize] = value;
-            extraBitsData[treeSize] = 0;
-            ++treeSize;
-            --repetitions;
-        }
-        if (repetitions == 7)
-        {
-            tree[treeSize] = value;
-            extraBitsData[treeSize] = 0;
-            ++treeSize;
-            --repetitions;
-        }
-        if (repetitions < 3)
-        {
-            for (int i = 0; i < repetitions; ++i)
+            if (run < 3)
             {
-                tree[treeSize] = value;
-                extraBitsData[treeSize] = 0;
-                ++treeSize;
-            }
-        }
-        else
-        {
-            int start = treeSize;
-            repetitions -= 3;
-            while (true)
-            {
-                tree[treeSize] = Constants.RepeatPreviousCodeLength;
-                extraBitsData[treeSize] = (byte)(repetitions & 0x3);
-                ++treeSize;
-                repetitions >>= 2;
-                if (repetitions == 0) break;
-                --repetitions;
-            }
-            Reverse(tree, start, treeSize);
-            Reverse(extraBitsData, start, treeSize);
-        }
-    }
-
-    private static void WriteHuffmanTreeRepetitionsZeros(int repetitions, ref int treeSize, byte[] tree, byte[] extraBitsData)
-    {
-        if (repetitions == 11)
-        {
-            tree[treeSize] = 0;
-            extraBitsData[treeSize] = 0;
-            ++treeSize;
-            --repetitions;
-        }
-        if (repetitions < 3)
-        {
-            for (int i = 0; i < repetitions; ++i)
-            {
-                tree[treeSize] = 0;
-                extraBitsData[treeSize] = 0;
-                ++treeSize;
-            }
-        }
-        else
-        {
-            int start = treeSize;
-            repetitions -= 3;
-            while (true)
-            {
-                tree[treeSize] = Constants.RepeatZeroCodeLength;
-                extraBitsData[treeSize] = (byte)(repetitions & 0x7);
-                ++treeSize;
-                repetitions >>= 3;
-                if (repetitions == 0) break;
-                --repetitions;
-            }
-            Reverse(tree, start, treeSize);
-            Reverse(extraBitsData, start, treeSize);
-        }
-    }
-
-    private static void DecideOverRleUse(ReadOnlySpan<byte> depth, int length, out bool useRleForNonZero, out bool useRleForZero)
-    {
-        int totalRepsZero = 0, totalRepsNonZero = 0, countRepsZero = 1, countRepsNonZero = 1;
-        for (int i = 0; i < length;)
-        {
-            byte value = depth[i];
-            int reps = 1;
-            for (int k = i + 1; k < length && depth[k] == value; ++k) ++reps;
-            if (reps >= 3 && value == 0) { totalRepsZero += reps; ++countRepsZero; }
-            if (reps >= 4 && value != 0) { totalRepsNonZero += reps; ++countRepsNonZero; }
-            i += reps;
-        }
-        useRleForNonZero = totalRepsNonZero > countRepsNonZero * 2;
-        useRleForZero = totalRepsZero > countRepsZero * 2;
-    }
-
-    /// <summary>Converts depths into the RLE'd code-length symbol sequence (values 0..17 plus extra bits).</summary>
-    public static void WriteHuffmanTree(ReadOnlySpan<byte> depth, int length, out int treeSize, byte[] tree, byte[] extraBitsData)
-    {
-        byte previousValue = Constants.InitialRepeatedCodeLength;
-        treeSize = 0;
-        int newLength = length;
-        for (int i = 0; i < length; ++i)
-        {
-            if (depth[length - i - 1] == 0) --newLength; else break;
-        }
-        bool useRleForNonZero = false, useRleForZero = false;
-        if (length > 50) DecideOverRleUse(depth, newLength, out useRleForNonZero, out useRleForZero);
-        for (int i = 0; i < newLength;)
-        {
-            byte value = depth[i];
-            int reps = 1;
-            if ((value != 0 && useRleForNonZero) || (value == 0 && useRleForZero))
-            {
-                for (int k = i + 1; k < newLength && depth[k] == value; ++k) ++reps;
-            }
-            if (value == 0)
-            {
-                WriteHuffmanTreeRepetitionsZeros(reps, ref treeSize, tree, extraBitsData);
+                for (; run != 0; --run) lengths[size++] = value;
             }
             else
             {
-                WriteHuffmanTreeRepetitions(previousValue, value, reps, ref treeSize, tree, extraBitsData);
-                previousValue = value;
+                size = AddRepeat(lengths, size, Constants.RepeatPreviousCodeLength, 2, run);
             }
-            i += reps;
         }
+        return size;
+    }
+
+    /// <summary>Number of consecutive symbols from the one at <paramref name="i"/> that share its code length.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int RunLength(ReadOnlySpan<byte> depth, ReadOnlySpan<ushort> used, int i)
+    {
+        int symbol = used[i];
+        byte value = depth[symbol];
+        int end = symbol + 1;
+        while ((uint)end < (uint)depth.Length && depth[end] == value) end++;
+        return end - symbol;
     }
 
     // ---------------------------------------------------------------- storing codes
 
-    private static void StoreHuffmanTreeOfHuffmanTreeToBitMask(int numCodes, ReadOnlySpan<byte> codeLengthBitdepth, BitWriter w)
+    private static void StoreCodeLengthCode(int numCodes, byte[] lengthDepths, BitWriter w)
     {
         ReadOnlySpan<byte> storageOrder = Constants.CodeLengthCodeOrder;
         ReadOnlySpan<byte> symbols = Constants.CodeLengthCodeSymbols;
-        ReadOnlySpan<byte> lengths = Constants.CodeLengthCodeBitLengths;
-        int skipSome = 0;
+        ReadOnlySpan<byte> widths = Constants.CodeLengthCodeBitLengths;
         int codesToStore = Constants.CodeLengthCodes;
         if (numCodes > 1)
         {
-            for (; codesToStore > 0; --codesToStore)
+            while (codesToStore > 0 && lengthDepths[storageOrder[codesToStore - 1]] == 0) --codesToStore;
+        }
+        int skip = 0;
+        if (lengthDepths[storageOrder[0]] == 0 && lengthDepths[storageOrder[1]] == 0)
+        {
+            skip = lengthDepths[storageOrder[2]] == 0 ? 3 : 2;
+        }
+        ulong bits = (ulong)skip;
+        int numBits = 2;
+        for (int i = skip; i < codesToStore; ++i)
+        {
+            int l = lengthDepths[storageOrder[i]];
+            bits |= (ulong)symbols[l] << numBits;
+            numBits += widths[l];
+            if (numBits > 48)
             {
-                if (codeLengthBitdepth[storageOrder[codesToStore - 1]] != 0) break;
+                w.WriteBits(numBits, bits);
+                bits = 0;
+                numBits = 0;
             }
         }
-        if (codeLengthBitdepth[storageOrder[0]] == 0 && codeLengthBitdepth[storageOrder[1]] == 0)
-        {
-            skipSome = 2;
-            if (codeLengthBitdepth[storageOrder[2]] == 0) skipSome = 3;
-        }
-        w.WriteBits(2, (ulong)skipSome);
-        for (int i = skipSome; i < codesToStore; ++i)
-        {
-            int l = codeLengthBitdepth[storageOrder[i]];
-            w.WriteBits(lengths[l], symbols[l]);
-        }
-    }
-
-    private static void StoreHuffmanTreeToBitMask(int huffmanTreeSize, byte[] huffmanTree, byte[] huffmanTreeExtraBits,
-        ReadOnlySpan<byte> codeLengthBitdepth, ReadOnlySpan<ushort> codeLengthBitdepthSymbols, BitWriter w)
-    {
-        for (int i = 0; i < huffmanTreeSize; ++i)
-        {
-            int ix = huffmanTree[i];
-            w.WriteBits(codeLengthBitdepth[ix], codeLengthBitdepthSymbols[ix]);
-            switch (ix)
-            {
-                case Constants.RepeatPreviousCodeLength:
-                    w.WriteBits(2, huffmanTreeExtraBits[i]);
-                    break;
-                case Constants.RepeatZeroCodeLength:
-                    w.WriteBits(3, huffmanTreeExtraBits[i]);
-                    break;
-            }
-        }
+        w.WriteBits(numBits, bits);
     }
 
     /// <summary>Stores a complex prefix code given symbol depths for an alphabet of <paramref name="num"/> symbols.</summary>
     public static void StoreHuffmanTree(ReadOnlySpan<byte> depths, int num, BitWriter w)
     {
         Scratch scratch = GetScratch();
-        byte[] huffmanTree = num <= Scratch.MaxAlphabet ? scratch.RleTree : new byte[num];
-        byte[] huffmanTreeExtraBits = num <= Scratch.MaxAlphabet ? scratch.RleExtra : new byte[num];
-        WriteHuffmanTree(depths, num, out int huffmanTreeSize, huffmanTree, huffmanTreeExtraBits);
-
-        Span<uint> histogram = stackalloc uint[Constants.CodeLengthCodes];
-        for (int i = 0; i < huffmanTreeSize; ++i) ++histogram[huffmanTree[i]];
-        int numCodes = 0;
-        int code = 0;
-        for (int i = 0; i < Constants.CodeLengthCodes; ++i)
-        {
-            if (histogram[i] != 0)
-            {
-                if (numCodes == 0) { code = i; numCodes = 1; }
-                else if (numCodes == 1) { numCodes = 2; break; }
-            }
-        }
-        byte[] codeLengthBitdepth = scratch.CodeLengthBitdepth;
-        ushort[] codeLengthBitdepthSymbols = scratch.CodeLengthSymbols;
-        Array.Clear(codeLengthBitdepth, 0, codeLengthBitdepth.Length);
-        CreateHuffmanTree(histogram, Constants.CodeLengthCodes, 5, codeLengthBitdepth);
-        ConvertBitDepthsToSymbols(codeLengthBitdepth, Constants.CodeLengthCodes, codeLengthBitdepthSymbols);
-        StoreHuffmanTreeOfHuffmanTreeToBitMask(numCodes, codeLengthBitdepth, w);
-        if (numCodes == 1) codeLengthBitdepth[code] = 0;
-        StoreHuffmanTreeToBitMask(huffmanTreeSize, huffmanTree, huffmanTreeExtraBits, codeLengthBitdepth, codeLengthBitdepthSymbols, w);
+        depths = depths.Slice(0, num);
+        StoreHuffmanTree(scratch, depths, scratch.Used.AsSpan(0, CollectUsed(depths, scratch.Used)), w);
     }
 
-    private static void StoreSimpleHuffmanTree(ReadOnlySpan<byte> depths, Span<int> symbols, int numSymbols, int maxBits, BitWriter w)
+    private static void StoreHuffmanTree(Scratch scratch, ReadOnlySpan<byte> depths, ReadOnlySpan<ushort> used, BitWriter w)
     {
-        w.WriteBits(2, 1);
-        w.WriteBits(2, (ulong)(numSymbols - 1));
-        for (int i = 0; i < numSymbols; i++)
+        ushort[] lengths = scratch.Lengths;
+        int size = WriteCodeLengths(depths, used, depths.Length > 50, lengths);
+        Span<uint> histogram = stackalloc uint[Constants.CodeLengthCodes];
+        histogram.Clear();
+        for (int i = 0; i < size; ++i) ++histogram[(byte)lengths[i]];
+
+        byte[] lengthDepths = scratch.LengthDepths;
+        uint[] lengthCodes = scratch.LengthCodes;
+        ushort[] lengthUsed = scratch.LengthUsed;
+        Array.Clear(lengthDepths, 0, lengthDepths.Length);
+        int numCodes = CollectUsed(histogram, lengthUsed);
+        BuildDepths(scratch, histogram, lengthUsed, numCodes, 5, lengthDepths);
+        AssignCodes(lengthDepths, 0, lengthUsed.AsSpan(0, numCodes), lengthCodes);
+        StoreCodeLengthCode(numCodes, lengthDepths, w);
+        // A lone code-length symbol takes no bits.
+        if (numCodes == 1) lengthCodes[lengthUsed[0]] = 0;
+        w.WriteCodeLengths(lengths.AsSpan(0, size), lengthCodes);
+    }
+
+    private static void StoreSimpleHuffmanTree(ReadOnlySpan<byte> depths, ReadOnlySpan<ushort> used, int maxBits, BitWriter w)
+    {
+        Span<int> symbols = stackalloc int[4];
+        int n = used.Length;
+        for (int i = 0; i < n; i++) symbols[i] = used[i];
+        for (int i = 0; i < n; i++)
         {
-            for (int j = i + 1; j < numSymbols; j++)
+            for (int j = i + 1; j < n; j++)
             {
                 if (depths[symbols[j]] < depths[symbols[i]]) (symbols[j], symbols[i]) = (symbols[i], symbols[j]);
             }
         }
-        for (int i = 0; i < numSymbols; i++) w.WriteBits(maxBits, (ulong)symbols[i]);
-        if (numSymbols == 4) w.WriteBits(1, depths[symbols[0]] == 1 ? 1UL : 0UL);
+        // At most 4 + 4 * 11 + 1 bits.
+        ulong bits = 1UL | ((ulong)(n - 1) << 2);
+        int numBits = 4;
+        for (int i = 0; i < n; i++, numBits += maxBits) bits |= (ulong)symbols[i] << numBits;
+        if (n == 4)
+        {
+            bits |= (depths[symbols[0]] == 1 ? 1UL : 0UL) << numBits;
+            ++numBits;
+        }
+        w.WriteBits(numBits, bits);
     }
 
     /// <summary>
-    /// Builds a prefix code for <paramref name="histogram"/> (first <paramref name="histogramLength"/> symbols of an
-    /// alphabet of <paramref name="alphabetSize"/>), stores it, and fills <paramref name="depth"/>/<paramref name="bits"/>.
+    /// Builds a prefix code for <paramref name="histogram"/> (the first symbols of an alphabet of
+    /// <paramref name="alphabetSize"/>), stores it, and fills <paramref name="codes"/> with (depth &lt;&lt; 16) | bits
+    /// per symbol of the histogram: zero for unused symbols and for a lone one, which takes no bits. Returns the bits
+    /// the histogram's symbols take with this code, plus <paramref name="extraBits"/> (when not empty) for each.
     /// </summary>
-    public static void BuildAndStoreHuffmanTree(ReadOnlySpan<uint> histogram, int histogramLength, int alphabetSize, byte[] depth, ushort[] bits, BitWriter w)
+    public static long BuildAndStoreHuffmanTree(ReadOnlySpan<uint> histogram, int alphabetSize, Span<uint> codes, BitWriter w, ReadOnlySpan<byte> extraBits = default)
     {
-        int count = 0;
-        Span<int> s4 = stackalloc int[4];
-        for (int i = 0; i < histogramLength; i++)
-        {
-            if (histogram[i] != 0)
-            {
-                if (count < 4) s4[count] = i;
-                else if (count > 4) break;
-                count++;
-            }
-        }
-        int maxBits = 0;
-        for (int maxBitsCounter = alphabetSize - 1; maxBitsCounter != 0; maxBitsCounter >>= 1) ++maxBits;
-
+        Scratch scratch = GetScratch();
+        ushort[] usedArray = scratch.Used;
+        int count = CollectUsed(histogram, usedArray);
+        ReadOnlySpan<ushort> used = usedArray.AsSpan(0, count);
+        int maxBits = alphabetSize <= 1 ? 0 : BitOperations.Log2((uint)(alphabetSize - 1)) + 1;
+        codes.Slice(0, histogram.Length).Clear();
         if (count <= 1)
         {
-            w.WriteBits(4, 1);
-            w.WriteBits(maxBits, (ulong)s4[0]);
-            depth[s4[0]] = 0;
-            bits[s4[0]] = 0;
-            return;
+            int symbol = count == 0 ? 0 : used[0];
+            w.WriteBits(4 + maxBits, 1UL | ((ulong)symbol << 4));
+            return count == 0 || extraBits.IsEmpty ? 0 : (long)histogram[symbol] * extraBits[symbol];
         }
-        Array.Clear(depth, 0, histogramLength);
-        CreateHuffmanTree(histogram, histogramLength, 15, depth);
-        ConvertBitDepthsToSymbols(depth, histogramLength, bits);
-        if (count <= 4)
+        byte[] depth = scratch.Depths;
+        Array.Clear(depth, 0, histogram.Length);
+        BuildDepths(scratch, histogram, usedArray, count, MaxDepth, depth);
+        AssignCodes(depth, 0, used, codes);
+        long bits = 0;
+        if (extraBits.IsEmpty)
         {
-            StoreSimpleHuffmanTree(depth, s4, count, maxBits, w);
+            foreach (ushort symbol in used) bits += (long)histogram[symbol] * depth[symbol];
         }
         else
         {
-            StoreHuffmanTree(depth, histogramLength, w);
+            foreach (ushort symbol in used) bits += (long)histogram[symbol] * (depth[symbol] + extraBits[symbol]);
         }
+        ReadOnlySpan<byte> depths = depth.AsSpan(0, histogram.Length);
+        if (count <= 4) StoreSimpleHuffmanTree(depths, used, maxBits, w);
+        else StoreHuffmanTree(scratch, depths, used, w);
+        return bits;
     }
 }

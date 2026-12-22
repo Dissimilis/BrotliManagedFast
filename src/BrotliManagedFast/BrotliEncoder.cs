@@ -88,9 +88,7 @@ public struct BrotliEncoder : IDisposable
     /// <summary>One-shot compression with options.</summary>
     public static bool TryCompress(ReadOnlySpan<byte> source, Span<byte> destination, out int bytesWritten, BrotliCompressionOptions? options)
     {
-        options = (options ?? BrotliCompressionOptions.Default).Clone();
-        if (options.SizeHint == 0) options.SizeHint = source.Length;
-        using var enc = new BrotliEncoder(options);
+        using var enc = new EncoderCore(options ?? BrotliCompressionOptions.Default, source.Length);
         OperationStatus status = enc.Compress(source, destination, out int consumed, out bytesWritten, isFinalBlock: true);
         if (status != OperationStatus.Done || consumed != source.Length)
         {
@@ -113,9 +111,7 @@ public struct BrotliEncoder : IDisposable
     public static void Compress(ReadOnlySpan<byte> source, IBufferWriter<byte> output, BrotliCompressionOptions? options = null)
     {
         if (output is null) throw new ArgumentNullException(nameof(output));
-        options = (options ?? BrotliCompressionOptions.Default).Clone();
-        if (options.SizeHint == 0) options.SizeHint = source.Length;
-        using var enc = new BrotliEncoder(options);
+        using var enc = new EncoderCore(options ?? BrotliCompressionOptions.Default, source.Length);
         int offset = 0;
         for (;;)
         {

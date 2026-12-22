@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 #if !NETSTANDARD2_0
 using System.Numerics;
+using System.Runtime.Intrinsics;
 #endif
 
 namespace BrotliManagedFast.Internal;
@@ -26,53 +27,49 @@ internal sealed partial class EncoderCore
     private const int OnePassMinRatio = 980;             // acceptable loss for the incompressible speed-up is 2%
 
     /// <summary>
-    /// The one-pass state. Every array is rented: the pool hands back dirty memory, and every entry is written
-    /// before it is read (a code entry for a symbol of depth zero is zeroed rather than left with stale bits).
+    /// The one-pass state. A thread keeps one idle, since on a small payload allocating it was much of the encode;
+    /// a reused one holds old data, and every entry is written before it is read.
     /// </summary>
-    private sealed class OnePassState : IDisposable
+    private sealed class OnePassState
     {
         /// <summary>
         /// The hot loop's tables in one array, so they cost one register: [0, 128) the compact command and distance
         /// code as (depth &lt;&lt; 16) | bits (symbols 0..63 commands, 64..127 distances), [128, 256) the command
         /// histogram, [256, 512) the literal code.
         /// </summary>
-        public readonly uint[] Codes = ArrayPool<uint>.Shared.Rent(512);
-        public readonly byte[] CmdDepth = ArrayPool<byte>.Shared.Rent(128);
-        public readonly ushort[] CmdBits = ArrayPool<ushort>.Shared.Rent(128);
+        public readonly uint[] Codes = new uint[512];
+        public readonly byte[] CmdDepth = new byte[128];
         /// <summary>The stored form of the command and distance trees, written verbatim at the start of the next block.</summary>
-        public byte[] StoredCmdCode = ArrayPool<byte>.Shared.Rent(512);
+        public byte[] StoredCmdCode = new byte[512];
         public int StoredCmdCodeBits;
-        public readonly byte[] LitDepth = ArrayPool<byte>.Shared.Rent(256);
-        public readonly ushort[] LitBits = ArrayPool<ushort>.Shared.Rent(256);
-        public readonly uint[] Histogram = ArrayPool<uint>.Shared.Rent(256);
-        public readonly byte[] TmpDepth = ArrayPool<byte>.Shared.Rent(Constants.NumCommandSymbols);
-        public readonly ushort[] TmpBits = ArrayPool<ushort>.Shared.Rent(64);
-        public readonly byte[] Depth64 = ArrayPool<byte>.Shared.Rent(64);
-        private bool _returned;
+        public readonly uint[] Histogram = new uint[256];
+        public readonly byte[] TmpDepth = new byte[Constants.NumCommandSymbols];
+        public readonly uint[] TmpCodes = new uint[64];
+        public readonly byte[] Depth64 = new byte[64];
 
-        public OnePassState()
+        private static readonly uint[] DefaultCodes = BuildDefaultCodes();
+
+        [ThreadStatic]
+        private static OnePassState? t_idle;
+
+        public static OnePassState Rent()
         {
-            DefaultCommandDepths.CopyTo(CmdDepth);
-            DefaultCommandBits.AsSpan().CopyTo(CmdBits);
-            for (int i = 0; i < 128; i++) Codes[i] = CmdDepth[i] == 0 ? 0 : ((uint)CmdDepth[i] << 16) | CmdBits[i];
-            DefaultCommandCode.CopyTo(StoredCmdCode);
-            StoredCmdCodeBits = DefaultCommandCodeNumBits;
+            OnePassState s = t_idle ?? new OnePassState();
+            t_idle = null;
+            DefaultCodes.CopyTo(s.Codes, 0);
+            DefaultCommandCode.CopyTo(s.StoredCmdCode);
+            s.StoredCmdCodeBits = DefaultCommandCodeNumBits;
+            return s;
         }
 
-        public void Dispose()
+        public static void Return(OnePassState s) => t_idle = s;
+
+        private static uint[] BuildDefaultCodes()
         {
-            if (_returned) return;
-            _returned = true;
-            ArrayPool<uint>.Shared.Return(Codes);
-            ArrayPool<byte>.Shared.Return(CmdDepth);
-            ArrayPool<ushort>.Shared.Return(CmdBits);
-            ArrayPool<byte>.Shared.Return(StoredCmdCode);
-            ArrayPool<byte>.Shared.Return(LitDepth);
-            ArrayPool<ushort>.Shared.Return(LitBits);
-            ArrayPool<uint>.Shared.Return(Histogram);
-            ArrayPool<byte>.Shared.Return(TmpDepth);
-            ArrayPool<ushort>.Shared.Return(TmpBits);
-            ArrayPool<byte>.Shared.Return(Depth64);
+            var codes = new uint[128];
+            ReadOnlySpan<byte> depths = DefaultCommandDepths;
+            for (int i = 0; i < depths.Length; i++) codes[i] = depths[i] == 0 ? 0 : ((uint)depths[i] << 16) | DefaultCommandBits[i];
+            return codes;
         }
     }
 
@@ -433,6 +430,64 @@ internal sealed partial class EncoderCore
     }
 
     /// <summary>
+    /// Counts bytes into <paramref name="histogram"/>, which is clear on entry. Longer inputs go to four tables in
+    /// turn, so runs of one byte do not wait for the previous increment of the same counter.
+    /// </summary>
+    private static void CountBytes(ref byte data, int length, uint[] histogram)
+    {
+        ref uint h = ref MemoryMarshal.GetReference(histogram.AsSpan(0, 256));
+        int i = 0;
+        if (length >= 1024)
+        {
+            Span<uint> stripes = stackalloc uint[3 * 256];
+            stripes.Clear();
+            ref uint h1 = ref MemoryMarshal.GetReference(stripes);
+            ref uint h2 = ref Unsafe.Add(ref h1, 256);
+            ref uint h3 = ref Unsafe.Add(ref h1, 512);
+            for (; i + 8 <= length; i += 8)
+            {
+                ulong w = Unsafe.ReadUnaligned<ulong>(ref Unsafe.Add(ref data, (nuint)(uint)i));
+                Unsafe.Add(ref h, (nuint)(byte)w)++;
+                Unsafe.Add(ref h1, (nuint)(byte)(w >> 8))++;
+                Unsafe.Add(ref h2, (nuint)(byte)(w >> 16))++;
+                Unsafe.Add(ref h3, (nuint)(byte)(w >> 24))++;
+                Unsafe.Add(ref h, (nuint)(byte)(w >> 32))++;
+                Unsafe.Add(ref h1, (nuint)(byte)(w >> 40))++;
+                Unsafe.Add(ref h2, (nuint)(byte)(w >> 48))++;
+                Unsafe.Add(ref h3, (nuint)(w >> 56))++;
+            }
+            for (int k = 0; k < 256; k++) Unsafe.Add(ref h, (nuint)(uint)k) += Unsafe.Add(ref h1, (nuint)(uint)k) + Unsafe.Add(ref h2, (nuint)(uint)k) + Unsafe.Add(ref h3, (nuint)(uint)k);
+        }
+        for (; i < length; i++) Unsafe.Add(ref h, (nuint)Unsafe.Add(ref data, (nuint)(uint)i))++;
+    }
+
+    /// <summary>Adds twice min(count, 11) to every count; returns the total added.</summary>
+    private static uint TripleFirstSamples(uint[] histogram)
+    {
+        uint added = 0;
+        int i = 0;
+#if !NETSTANDARD2_0
+        ref uint h = ref MemoryMarshal.GetReference(histogram.AsSpan(0, 256));
+        Vector256<uint> total = Vector256<uint>.Zero;
+        for (; i < 256; i += 8)
+        {
+            Vector256<uint> v = Vector256.LoadUnsafe(ref h, (nuint)(uint)i);
+            Vector256<uint> adjust = Vector256.Min(v, Vector256.Create(11u)) << 1;
+            total += adjust;
+            (v + adjust).StoreUnsafe(ref h, (nuint)(uint)i);
+        }
+        added = Vector256.Sum(total);
+#endif
+        for (; i < 256; i++)
+        {
+            uint adjust = 2 * Math.Min(histogram[i], 11u);
+            histogram[i] += adjust;
+            added += adjust;
+        }
+        return added;
+    }
+
+    /// <summary>
     /// Builds the literal code from the block's bytes (a sample for long blocks) and stores it; returns the estimated
     /// cost in millibytes per literal (reference BuildAndStoreLiteralPrefixCode).
     /// </summary>
@@ -444,15 +499,9 @@ internal sealed partial class EncoderCore
         long histogramTotal;
         if (inputSize < 1 << 15)
         {
-            for (int i = 0; i < inputSize; ++i) ++histogram[Unsafe.Add(ref b, inputIdx + i)];
-            histogramTotal = inputSize;
-            for (int i = 0; i < 256; ++i)
-            {
-                // The first 11 samples weigh three times: the LZ77 phase flattens the literal histogram.
-                uint adjust = 2 * Math.Min(histogram[i], 11u);
-                histogram[i] += adjust;
-                histogramTotal += adjust;
-            }
+            CountBytes(ref Unsafe.Add(ref b, (nuint)(uint)inputIdx), inputSize, histogram);
+            // The first 11 samples weigh three times: the LZ77 phase flattens the literal histogram.
+            histogramTotal = inputSize + TripleFirstSamples(histogram);
         }
         else
         {
@@ -467,15 +516,7 @@ internal sealed partial class EncoderCore
                 histogramTotal += adjust;
             }
         }
-        // A single-symbol code leaves the other depths untouched, and the pool's memory is dirty.
-        Array.Clear(s.LitDepth, 0, 256);
-        HuffmanEncoder.BuildAndStoreHuffmanTree(histogram, 256, 256, s.LitDepth, s.LitBits, _writer);
-        long literalRatio = 0;
-        for (int i = 0; i < 256; ++i)
-        {
-            if (histogram[i] != 0) literalRatio += histogram[i] * (long)s.LitDepth[i];
-            s.Codes[256 + i] = s.LitDepth[i] == 0 ? 0 : ((uint)s.LitDepth[i] << 16) | s.LitBits[i];
-        }
+        long literalRatio = HuffmanEncoder.BuildAndStoreHuffmanTree(histogram, 256, s.Codes.AsSpan(256, 256), _writer);
         return (int)(literalRatio * 125 / histogramTotal);
     }
 
@@ -488,14 +529,14 @@ internal sealed partial class EncoderCore
     {
         ReadOnlySpan<uint> histogram = s.Codes.AsSpan(128, 128);
         byte[] depth = s.CmdDepth;
-        ushort[] bits = s.CmdBits;
         byte[] tmpDepth = s.TmpDepth;
-        ushort[] tmpBits = s.TmpBits;
+        uint[] tmpCodes = s.TmpCodes;
+        uint[] codes = s.Codes;
         byte[] d64 = s.Depth64;
         Array.Clear(tmpDepth, 0, Constants.NumCommandSymbols);
-        HuffmanEncoder.CreateHuffmanTree(histogram.Slice(0, 64), 64, 15, d64);
+        HuffmanEncoder.CreateHuffmanTree(histogram.Slice(0, 64), 15, d64);
         Array.Copy(d64, 0, depth, 0, 64);
-        HuffmanEncoder.CreateHuffmanTree(histogram.Slice(64, 64), 64, 14, d64);
+        HuffmanEncoder.CreateHuffmanTree(histogram.Slice(64, 64), 14, d64);
         Array.Copy(d64, 0, depth, 64, 64);
         Array.Copy(depth, 0, tmpDepth, 0, 24);
         Array.Copy(depth, 40, tmpDepth, 24, 8);
@@ -503,16 +544,14 @@ internal sealed partial class EncoderCore
         Array.Copy(depth, 48, tmpDepth, 40, 8);
         Array.Copy(depth, 32, tmpDepth, 48, 8);
         Array.Copy(depth, 56, tmpDepth, 56, 8);
-        HuffmanEncoder.ConvertBitDepthsToSymbols(tmpDepth, 64, tmpBits);
-        Array.Copy(tmpBits, 0, bits, 0, 24);
-        Array.Copy(tmpBits, 32, bits, 24, 8);
-        Array.Copy(tmpBits, 48, bits, 32, 8);
-        Array.Copy(tmpBits, 24, bits, 40, 8);
-        Array.Copy(tmpBits, 40, bits, 48, 8);
-        Array.Copy(tmpBits, 56, bits, 56, 8);
-        HuffmanEncoder.ConvertBitDepthsToSymbols(depth.AsSpan(64, 64), 64, tmpBits);
-        Array.Copy(tmpBits, 0, bits, 64, 64);
-        for (int i = 0; i < 128; i++) s.Codes[i] = depth[i] == 0 ? 0 : ((uint)depth[i] << 16) | bits[i];
+        HuffmanEncoder.ConvertDepthsToCodes(tmpDepth, 0, 64, tmpCodes);
+        Array.Copy(tmpCodes, 0, codes, 0, 24);
+        Array.Copy(tmpCodes, 32, codes, 24, 8);
+        Array.Copy(tmpCodes, 48, codes, 32, 8);
+        Array.Copy(tmpCodes, 24, codes, 40, 8);
+        Array.Copy(tmpCodes, 40, codes, 48, 8);
+        Array.Copy(tmpCodes, 56, codes, 56, 8);
+        HuffmanEncoder.ConvertDepthsToCodes(depth, 64, 64, codes.AsSpan(64, 64));
 
         // The depths in the full command alphabet.
         Array.Clear(tmpDepth, 0, 64);
@@ -541,10 +580,10 @@ internal sealed partial class EncoderCore
         for (int i = 0; i < len; i += sampleRate) ++histo[buf[dataIdx + i]];
         int total = (len + sampleRate - 1) / sampleRate;
         double r = (Log2(total) + 0.5) * total + 200;
-        byte[] depths = s.LitDepth;
+        uint[] codes = s.Codes;
         for (int i = 0; i < 256; ++i)
         {
-            if (histo[i] != 0) r -= histo[i] * (depths[i] + Log2(histo[i]));
+            if (histo[i] != 0) r -= histo[i] * ((codes[256 + i] >> 16) + Log2(histo[i]));
         }
         return r >= 0.0;
 
@@ -676,8 +715,7 @@ internal sealed partial class EncoderCore
             int n = cw.ByteLength;
             if (s.StoredCmdCode.Length < n + 1)
             {
-                ArrayPool<byte>.Shared.Return(s.StoredCmdCode);
-                s.StoredCmdCode = ArrayPool<byte>.Shared.Rent(n + 16);
+                s.StoredCmdCode = new byte[n + 16];
             }
             Array.Copy(cw.Storage, s.StoredCmdCode, n);
             s.StoredCmdCodeBits = (int)cw.BitPosition;
